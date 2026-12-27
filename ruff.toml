@@ -1,0 +1,7 @@
+# 显式锁定规则集：ruff 默认规则随版本变化，锁死才能保证 CI 与本地结果一致
+target-version = "py312"
+# vendor 是上游同步代码（agent-memory-kit 的 amk.py 原样导入），改动会破坏 vendor 一致性，不参与 lint
+extend-exclude = ["backend/vendor"]
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
