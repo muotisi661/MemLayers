@@ -1,0 +1,50 @@
+# 更新日志
+
+本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## v0.1.0 — 第一期 · 记忆层可视化
+
+第一期把「分层记忆治理」跑通成一个可本地运行、可交互演示的完整系统：一套四层记忆模型、一个只读的样本 vault、一组带沙盒隔离的后端接口、一个无构建的液态玻璃可视化前端。
+
+### 新增
+
+- **四层记忆模型**：L0 KERNEL（每次启动必读的核心事实，带字符上限与 KERNEL / user 双配额）、L1 VAULT（按主题分目录的结构化长期记忆）、L2 INDEX（索引与摘要）、L3 ARCHIVE（归档，不删除）。每条记忆带 `verified` 日期，保鲜档位（新鲜/临期/过期/缺 verified）用时现算、不落盘存状态。
+- **数据层解析**：解析 vault 为统一的 `MemoryEntry` 模型（id / title / tags / verified / freshness / content / path / warnings），附 12 条虚构样本的 `sample-vault/` 作为演示数据。
+- **后端八接口与沙盒隔离**：`GET /health`、`GET /layers`、`GET /memories`、`GET /memories/{id}`、`GET /freshness?at=`、`POST /feed`、`POST /dream/preview`、`POST /dream/apply`，另有 `GET /sandbox`、`POST /sandbox/reset` 两个沙盒管理接口。所有读写都落在沙盒副本（`.sandbox/vault`），样本源 `sample-vault/` 永不被改写。
+- **投喂判定（规则引擎 v1）**：按「易腐值 → 约束/偏好（L0 候选，满时只给挤掉建议）→ 流程/步骤 → 长文/资料 → 一句话事实 → 判不了进 inbox」的顺序给出层级与理由；先判定、`apply=true` 才写入沙盒。
+- **dream 归并**：`/dream/preview` 输出旧句→新句改写 diff（不落盘），`/dream/apply` 把改写写入沙盒并返回回执；改写口径是改写原句不留补丁，同时把目标条目 `verified` 更新为两者较新日期；`/sandbox/reset` 一键恢复样本原件。
+- **液态玻璃可视化**：单页、无构建、无外部 CDN，离线可开。包含 hero 记忆总量、四层玻璃板与 L0 双配额条、保鲜时间轴滑杆（-30 ~ +180 天，四档计数随基准日现算）、按层筛选、投喂判定闭环（判定 → 写入沙盒 → 重置沙盒）、dream 归并 diff 演示；390px 移动端单列不溢出，键盘焦点可见，尊重 `prefers-reduced-motion`。
+- **测试与 CI**：74 个 pytest 用例（解析、接口、沙盒、投喂、dream、前端锚点、冒烟），CI 跑 ruff + pytest。
+- **文档**：README 快速开始、接口一览与页面截图；`docs/` 下有数据层、后端 API、可视化前端三份设计文档，以及项目主页落地页 `docs/index.html`。
+
+### 快速开始
+
+与 README「快速启动」一致：
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate            # Windows；Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+# 一条命令启动（默认 127.0.0.1:8000，可用 MEMLAYERS_HOST / MEMLAYERS_PORT 覆盖）
+python -m backend.app
+# 等价写法：uvicorn backend.app:app --host 127.0.0.1 --port 8000
+```
+
+启动后打开 `http://127.0.0.1:8000` 即见可视化前端；`http://127.0.0.1:8000/docs` 看 OpenAPI；`GET /health` 是连通性探针。
+
+跑测试：
+
+```bash
+python -m pytest -q
+```
+
+### 已知限制
+
+- **dream 冲突检测 v1 只认端口**：自动检测冲突对目前仅识别端口取值冲突，未覆盖其他类型的冲突（时间、名称、路径等）。
+- **`dream/apply` 无并发锁**：同一沙盒同时被多次 apply 时没有互斥保护，适合单人本地演示，不适合并发调用。
+- **`httpx` 弃用警告待迁移**：测试运行时 Starlette 的 TestClient 报 `httpx` 弃用警告（建议迁 `httpx2`），尚未迁移，仅告警不影响用例结果。
+- 第二期（本地 RAG 问答）与第三期（内容摄入流水线）尚未开始，见 README 路线图。
+
+### 许可
+
+MIT
