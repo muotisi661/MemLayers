@@ -55,17 +55,39 @@ python -m backend.app
 - **dream 归并**：点「预览归并」调 `POST /dream/preview` 显示 diff（旧句红删线、新句绿、受影响文件与 verified 更新说明；无冲突时显示明确空状态）→「应用到沙盒」调 `POST /dream/apply` 只写沙盒并刷新四层板/条目表/保鲜计数 → 再次预览应显示无冲突 → 重置沙盒后冲突对恢复。
 - **移动端与无障碍**：390px 宽单列不溢出；键盘焦点可见；尊重 `prefers-reduced-motion`。
 
-## 页面截图（占位）
+## 页面截图
 
-> 截图待补：下方为占位说明，仓库暂不预置图片；本地启动后按清单自行截取并替换。
+> 均为本地 `http://127.0.0.1:8000` 真实页面截取：桌面视口宽 1280，移动端 390；截图前沙盒已重置为初始 12 条样本。演示数据为虚构样本，不含真实个人信息。
 
-| 位置 | 内容 | 建议文件名 |
-|---|---|---|
-| 概览 | hero 总量 + 四层玻璃板 + L0 双配额条 | `docs/screenshots/overview.png`（待补） |
-| 保鲜时间轴 | 滑杆调日期与四档计数随动 | `docs/screenshots/timeline.png`（待补） |
-| 投喂判定 | 判定结果与写入沙盒闭环 | `docs/screenshots/feed.png`（待补） |
-| dream 归并 | diff 旧句红删线/新句绿 + verified 更新说明 | `docs/screenshots/dream-diff.png`（待补） |
-| 移动端 | 390px 宽布局 | `docs/screenshots/mobile.png`（待补） |
+### 四层总览
+
+![四层总览：hero 记忆总量、四层玻璃板与 L0 双配额条](docs/assets/overview.png)
+
+hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 KERNEL 2200 / user 1375 双配额条。
+
+### 保鲜时间轴
+
+![保鲜时间轴：滑杆调基准日，四档计数随动](docs/assets/timeline.png)
+
+拖动日期滑杆（基准日 +21 天）后，新鲜/临期/过期/缺 verified 四档计数按 `GET /freshness?at=` 现算。
+
+### 投喂判定
+
+![投喂判定：易腐示例判定为 L1 并写入沙盒](docs/assets/feed.png)
+
+填入易腐示例「本地端口是 8080」→「判定」给出层级 L1 与理由 →「写入沙盒」落副本并留回执。
+
+### dream 归并
+
+![dream 归并：端口 11434 → 8080 的 diff 与 verified 更新说明](docs/assets/dream-diff.png)
+
+点「预览归并」后的 diff：旧句红删线、新句绿，附受影响文件与 verified 更新说明。
+
+### 移动端
+
+![移动端 390px 宽单列布局](docs/assets/mobile.png)
+
+390px 视口下单列排布不溢出。
 
 ### 环境变量
 
