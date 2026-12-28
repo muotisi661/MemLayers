@@ -1,4 +1,4 @@
-"""SECURITY-REVIEW 第一条：API Bearer token 鉴权与非 loopback 启动闸门。
+"""API Bearer token 鉴权与非 loopback 启动闸门。
 
 覆盖：无 token 时默认开放；设 MEMLAYERS_TOKEN 后无头 401、对头 200、错头 401；
 /health 与静态页豁免；非 loopback + 无 token 拒绝启动（闸门函数 + CLI 实测）。
