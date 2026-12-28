@@ -4,6 +4,8 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
+[项目主页](https://muotisi661.github.io/MemLayers/) · [Release v0.1.0](https://github.com/muotisi661/MemLayers/releases/tag/v0.1.0) · [更新日志](CHANGELOG.md)
+
 大多数 AI 助手的「记忆」只是一段不断变长的聊天记录。MemLayers 把记忆当成需要治理的资产：
 分层存放、带保鲜期、过期要重新验证、冲突时改写原句而不是叠补丁。
 
