@@ -102,8 +102,8 @@ def _title_of(fm_text: str, body: str, stem: str) -> str:
     return stem
 
 
-def _verified_of(fm_text: str, warnings: list[str]) -> date | None:
-    """解析 verified；缺失为 None 且不算异常，格式/日期非法记 warning。"""
+def _verified_of(fm_text: str, warnings: list[str], today: date) -> date | None:
+    """解析 verified；缺失为 None 且不算异常，格式/日期非法/未来日期记 warning。"""
     m = _VERIFIED_LINE_RE.search(fm_text)
     if not m:
         return None
@@ -112,10 +112,14 @@ def _verified_of(fm_text: str, warnings: list[str]) -> date | None:
         warnings.append(f"verified 日期格式异常：{raw or '(空)'}")
         return None
     try:
-        return datetime.strptime(raw, "%Y-%m-%d").date()
+        parsed = datetime.strptime(raw, "%Y-%m-%d").date()
     except ValueError:
         warnings.append(f"verified 日期无效：{raw}")
         return None
+    if parsed > today:
+        # 未来日期不算非法，保留日期，仅记 warning 提醒复核
+        warnings.append(f"verified 为未来日期：{raw}（晚于 {today.isoformat()}）")
+    return parsed
 
 
 def parse_entry(path: Path, root: Path, today: date | None = None) -> MemoryEntry:
@@ -144,7 +148,7 @@ def parse_entry(path: Path, root: Path, today: date | None = None) -> MemoryEntr
         tags, tag_problems = amk.parse_tags(fm_text)
         warnings.extend(f"tags：{p}" for p in tag_problems)
 
-    verified = _verified_of(fm_text, warnings)
+    verified = _verified_of(fm_text, warnings, today)
     title = _title_of(fm_text, body, path.stem)
 
     return MemoryEntry(

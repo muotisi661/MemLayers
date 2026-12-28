@@ -156,6 +156,19 @@ def test_bad_verified_date_is_warning(tmp_path):
         assert e.title == "日期坏样例"
 
 
+def test_future_verified_is_warning(tmp_path):
+    # M2 遗留决议：verified 晚于解析日不算非法，保留日期并记 warning
+    text = "---\ntags: [fact]\nverified: 2027-01-01\n---\n\n# 未来日期\n\n正文。\n"
+    e = parse_entry(_write(tmp_path, "memory/facts/future.md", text), tmp_path, today=TODAY)
+    assert e.verified == date(2027, 1, 1)
+    assert e.freshness == Freshness.FRESH  # 负 age 按现行阈值归 fresh
+    assert any("未来日期" in w for w in e.warnings)
+    # 当天日期不记 warning
+    text_same = "---\ntags: [fact]\nverified: 2026-12-27\n---\n\n# 当天\n"
+    e2 = parse_entry(_write(tmp_path, "memory/facts/same.md", text_same), tmp_path, today=TODAY)
+    assert e2.warnings == []
+
+
 def test_duplicate_frontmatter_keys_is_warning(tmp_path):
     text = "---\ntags: [fact]\nverified: 2026-12-27\nverified: 2026-12-01\n---\n\n# 重复键\n"
     e = parse_entry(_write(tmp_path, "memory/facts/dup.md", text), tmp_path, today=TODAY)
