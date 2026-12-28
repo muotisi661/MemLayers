@@ -98,6 +98,7 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 | `MEMLAYERS_VAULT` | `sample-vault/` | 源 vault（只读原件，任何写接口都不碰） |
 | `MEMLAYERS_SANDBOX_DIR` | `.sandbox/vault/` | 沙盒副本目录（已 `.gitignore`） |
 | `MEMLAYERS_HOST` / `MEMLAYERS_PORT` | `127.0.0.1` / `8000` | 监听地址 |
+| `MEMLAYERS_TOKEN` | 未设（不鉴权） | 可选访问令牌；设定后 API 要求 `Authorization: Bearer <token>`，静态页与 `/health` 豁免 |
 
 ### 沙盒与读写口径
 
@@ -139,6 +140,32 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `POST /dream/apply` | 应用归并到沙盒副本（返回回执） |
 | `GET /sandbox` | 沙盒状态 |
 | `POST /sandbox/reset` | 清空沙盒并从源重新复制 |
+
+## 安全说明
+
+- **默认仅本机可用**：服务默认只监听 `127.0.0.1`，不设 token 时所有接口对回环地址开放，适合本地个人使用与演示。
+- **暴露到网络必须设 token**：把 `MEMLAYERS_HOST` 设为非 loopback 地址（如 `0.0.0.0` 或局域网 IP）前，必须设置 `MEMLAYERS_TOKEN`；否则 `python -m backend.app` 会直接打印错误并拒绝启动（退出码 2）。
+- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`）要求请求头 `Authorization: Bearer <token>`，缺失或错误返回 `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
+
+  ```bash
+  export MEMLAYERS_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  python -m backend.app
+  curl -H "Authorization: Bearer $MEMLAYERS_TOKEN" http://127.0.0.1:8000/layers
+  # 不带对头会得到 401；/health 与 / 不需要令牌
+  ```
+
+- **token 生成建议**：用密码学安全随机数生成，至少 32 字节熵，例如
+
+  ```bash
+  python -c "import secrets; print(secrets.token_urlsafe(32))"   # 推荐
+  openssl rand -base64 32                                        # 备选
+  ```
+
+  不要把真实 token 写进代码、文档或提交历史；用环境变量或本地 `.env`（已 `.gitignore`）注入。token 只保存在浏览器 `localStorage`，请勿在共享终端登录。
+- **注意事项**：
+  - 启动闸门读取的是 `MEMLAYERS_HOST` 环境变量；若改用 `uvicorn backend.app:app --host 0.0.0.0` 绕过 `python -m backend.app`，闸门不会生效，请自行同时设置 `MEMLAYERS_TOKEN`（或一并设 `MEMLAYERS_HOST`）。
+  - `/docs` 与 `/openapi.json` 只暴露接口描述，不包含记忆数据，未纳入令牌保护。
+  - 需要 HTTPS 时请放在反向代理（Nginx/Caddy 等）后终止 TLS，Bearer token 在明文 HTTP 上可被链路抓包。
 
 ## License
 

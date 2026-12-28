@@ -721,8 +721,38 @@
       return 'L2';
     }
 
+    /* 访问令牌：后端设了 MEMLAYERS_TOKEN 时，页面从 localStorage 读 token 带到 Authorization 头；
+       收到 401 时弹窗让用户填入并记住（刷新后自动带上）。静态页面本身免鉴权，可直接打开。 */
+    var TOKEN_KEY = 'memlayers_token';
+    function readToken() {
+      try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+    }
+    function saveToken(t) {
+      try { localStorage.setItem(TOKEN_KEY, t); } catch (e) { /* 隐私模式下忽略 */ }
+    }
+    function authFetch(url, opts) {
+      opts = opts || {};
+      var headers = {};
+      var k;
+      for (k in (opts.headers || {})) headers[k] = opts.headers[k];
+      var token = readToken();
+      if (token) headers.Authorization = 'Bearer ' + token;
+      opts.headers = headers;
+      return fetch(url, opts).then(function (res) {
+        if (res.status === 401) {
+          var input = window.prompt('此 MemLayers 服务已开启访问令牌保护，请输入 MEMLAYERS_TOKEN：', token);
+          if (input && input.trim()) {
+            saveToken(input.trim());
+            window.location.reload();
+          }
+          throw new Error('401 需要访问令牌：请在弹窗中填入 MEMLAYERS_TOKEN');
+        }
+        return res;
+      });
+    }
+
     function getJSON(url) {
-      return fetch(url).then(function (res) {
+      return authFetch(url).then(function (res) {
         if (!res.ok) throw new Error(res.status + ' ' + url);
         return res.json();
       });
@@ -735,7 +765,7 @@
         opts.headers = { 'Content-Type': 'application/json' };
         opts.body = JSON.stringify(body);
       }
-      return fetch(url, opts).then(function (res) {
+      return authFetch(url, opts).then(function (res) {
         return res.text().then(function (txt) {
           var data = null;
           if (txt) { try { data = JSON.parse(txt); } catch (e) { data = null; } }

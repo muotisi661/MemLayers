@@ -6,17 +6,22 @@ sample-vault）；写接口只写沙盒，样本原件永不被改写。`POST /s
 - MEMLAYERS_VAULT：源 vault 根目录，默认仓库内 sample-vault
 - MEMLAYERS_SANDBOX_DIR：沙盒目录，默认仓库内 .sandbox/vault（.gitignore）
 - MEMLAYERS_HOST / MEMLAYERS_PORT：uvicorn 监听地址，默认 127.0.0.1:8000
+- MEMLAYERS_TOKEN：可选访问令牌；设定后所有 API 路由要求 Authorization: Bearer <token>，
+  静态页面与 /health 豁免。MEMLAYERS_HOST 非 loopback 时必须设定，否则拒绝启动
 启动：python -m backend.app 或 uvicorn backend.app:app
 """
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import os
+import sys
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -34,6 +39,59 @@ L0_CHAR_LIMIT = L0_KERNEL_LIMIT  # 兼容段1导出的常量名
 # 仓库根目录（backend/ 的上一级）
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_VAULT = _REPO_ROOT / "sample-vault"
+
+
+# ---------- 访问控制：可选 Bearer token + 非 loopback 启动闸门 ----------
+
+# 受保护的 API 路由前缀；静态页面（/ 与静态资源）与 /health 豁免
+_PROTECTED_PREFIXES = ("/layers", "/memories", "/freshness", "/feed", "/dream", "/sandbox")
+
+# 启动闸门提示：暴露到非 loopback 接口却未设 token
+_GATE_ERROR = (
+    "拒绝启动：MEMLAYERS_HOST={host} 不是本机回环地址（loopback），"
+    "但未设置 MEMLAYERS_TOKEN。暴露到网络接口前必须先设访问令牌，"
+    "例如：MEMLAYERS_TOKEN=<随机长串>（生成建议见 README 安全说明）。"
+)
+
+
+def env_token() -> str | None:
+    """读取 MEMLAYERS_TOKEN（每次现读环境变量）；空串视为未设置。"""
+    token = os.environ.get("MEMLAYERS_TOKEN", "").strip()
+    return token or None
+
+
+def is_loopback_host(host: str) -> bool:
+    """判断监听地址是否为本机回环：localhost / 127.0.0.0/8 / ::1（含 [::1] 写法）。"""
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def check_startup_security(host: str | None = None, token: str | None = None) -> str | None:
+    """启动闸门（纯函数）：配置可启动返回 None，否则返回中文错误文案。"""
+    host = os.environ.get("MEMLAYERS_HOST", "127.0.0.1") if host is None else host
+    token = env_token() if token is None else (token.strip() or None)
+    if not is_loopback_host(host) and not token:
+        return _GATE_ERROR.format(host=host)
+    return None
+
+
+def enforce_startup_security() -> None:
+    """启动前调用：配置不满足暴露要求时打印明确错误并以非零码退出。"""
+    problem = check_startup_security()
+    if problem:
+        print(problem, file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _is_protected_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _PROTECTED_PREFIXES)
 
 
 @asynccontextmanager
@@ -55,6 +113,22 @@ app = FastAPI(
     ),
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def api_token_guard(request: Request, call_next):
+    """设了 MEMLAYERS_TOKEN 时，受保护 API 路由必须带正确的 Bearer token，否则 401。"""
+    token = env_token()
+    if token and _is_protected_path(request.url.path):
+        header = request.headers.get("authorization", "")
+        scheme, _, provided = header.partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(provided.strip(), token):
+            return JSONResponse(
+                {"detail": "需要访问令牌：请求头 Authorization: Bearer <token>（MEMLAYERS_TOKEN）"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
 
 
 def get_vault_dir() -> Path:
@@ -473,6 +547,7 @@ app.mount(
 if __name__ == "__main__":  # pragma: no cover
     import uvicorn
 
+    enforce_startup_security()
     host = os.environ.get("MEMLAYERS_HOST", "127.0.0.1")
     port = int(os.environ.get("MEMLAYERS_PORT", "8000"))
     uvicorn.run(app, host=host, port=port)

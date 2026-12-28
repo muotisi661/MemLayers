@@ -2,6 +2,15 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布
+
+### 安全修复
+
+- **API 访问令牌（可选）**：设置环境变量 `MEMLAYERS_TOKEN` 后，所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`）要求 `Authorization: Bearer <token>`，缺失/错误返回 `401`；静态页面与 `GET /health` 豁免。前端从 `localStorage` 读 token 并在 401 时弹窗填入，页面可直接打开。未设 token 时行为与之前完全一致（loopback 本地演示）。
+- **非 loopback 启动闸门**：`MEMLAYERS_HOST` 不是 `127.0.0.1` / `localhost` / `::1` 且未设 `MEMLAYERS_TOKEN` 时，`python -m backend.app` 打印明确错误并以退出码 2 拒绝启动。
+- **测试**：新增 `tests/test_auth.py`（88 个用例全过），覆盖无头 401、对头 200、错头/畸形头 401、`/health` 与静态页豁免、启动闸门函数与 CLI 拒绝启动。
+- **文档**：README 新增「安全说明」，SECURITY-REVIEW.md 第一条 Medium 标注已修复。
+
 ## v0.1.0 — 第一期 · 记忆层可视化
 
 第一期把「分层记忆治理」跑通成一个可本地运行、可交互演示的完整系统：一套四层记忆模型、一个只读的样本 vault、一组带沙盒隔离的后端接口、一个无构建的液态玻璃可视化前端。
