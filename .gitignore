@@ -7,6 +7,9 @@ venv/
 .ruff_cache/
 *.egg-info/
 
+# 沙盒副本（运行时生成，永不进仓）
+.sandbox/
+
 # Node / frontend
 node_modules/
 dist/

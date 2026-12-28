@@ -31,7 +31,32 @@ MemLayers 是它之上的「应用」：把同一套治理理念做成可交互�
 
 ## 快速启动
 
-> 第一期开发中，启动方式随 M3（后端 API）落地后补齐。
+```bash
+python -m venv .venv
+.venv\Scripts\activate            # Windows；Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn backend.app:app --port 8000
+```
+
+启动后打开 `http://127.0.0.1:8000/docs` 看 OpenAPI；`GET /health` 是连通性探针。
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MEMLAYERS_VAULT` | `sample-vault/` | 源 vault（只读原件，任何写接口都不碰） |
+| `MEMLAYERS_SANDBOX_DIR` | `.sandbox/vault/` | 沙盒副本目录（已 `.gitignore`） |
+| `MEMLAYERS_HOST` / `MEMLAYERS_PORT` | `127.0.0.1` / `8000` | 监听地址 |
+
+### 沙盒与读写口径
+
+- 启动时把源 vault 复制到沙盒目录；**所有只读接口（`/layers`、`/memories`、`/memories/{id}`、`/freshness`）统一读沙盒**，写接口只写沙盒，样本源 `sample-vault/` 永不被改写。
+- `POST /sandbox/reset` 一键清空沙盒并从源重新复制，reset 后沙盒即样本原件；`GET /sandbox` 看沙盒状态。
+- `POST /feed` 投喂判定（规则引擎 v1）：返回判定层级 + 理由 + 目标路径建议；`apply=true` 才写入沙盒。规则顺序：易腐值 → 约束/偏好（L0 候选，满时只给挤掉建议不自动挤）→ 流程/步骤 → 长文/资料 → 一句话事实 → 判不了进 inbox。
+
+### 接口一览
+
+`GET /layers`、`GET /memories?layer=L1`、`GET /memories/{id}`、`GET /freshness?at=YYYY-MM-DD`、`POST /feed`、`GET /sandbox`、`POST /sandbox/reset`、`GET /health`。
 
 ## License
 

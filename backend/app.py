@@ -1,8 +1,10 @@
-"""M3 后端 API：FastAPI 骨架（段1+段2）。
+"""M3 后端 API：FastAPI（段1+段2+段3）。
 
-只读解析 vault（默认 sample-vault），解析器复用 backend/parser.py，不改变其口径。
+读写口径（段3 起）：所有接口统一读**沙盒副本**（启动时从源 vault 复制，默认源为仓库内
+sample-vault）；写接口只写沙盒，样本原件永不被改写。`POST /sandbox/reset` 一键从源恢复。
 环境变量：
-- MEMLAYERS_VAULT：vault 根目录，默认仓库内 sample-vault
+- MEMLAYERS_VAULT：源 vault 根目录，默认仓库内 sample-vault
+- MEMLAYERS_SANDBOX_DIR：沙盒目录，默认仓库内 .sandbox/vault（.gitignore）
 - MEMLAYERS_HOST / MEMLAYERS_PORT：uvicorn 监听地址，默认 127.0.0.1:8000
 启动：python -m backend.app 或 uvicorn backend.app:app
 """
@@ -10,13 +12,17 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from .parser import Layer, MemoryEntry, parse_vault
+from .rules import KERNEL_PATH, Decision, classify
+from .sandbox import SandboxError, ensure_sandbox, reset_sandbox, source_dir
 
 # L0 子项字符硬上限，与 vendor/amk.py 的 DEFAULT_LIMIT、DEFAULT_USER_LIMIT 口径一致
 L0_KERNEL_LIMIT = 2200  # kernel/KERNEL.md
@@ -27,17 +33,34 @@ L0_CHAR_LIMIT = L0_KERNEL_LIMIT  # 兼容段1导出的常量名
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DEFAULT_VAULT = _REPO_ROOT / "sample-vault"
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """启动时把源 vault 复制到沙盒；配置非法留给请求时报 400。"""
+    try:
+        ensure_sandbox()
+    except SandboxError:
+        pass
+    yield
+
+
 app = FastAPI(
     title="MemLayers API",
-    version="0.2.0",
-    description="分层记忆治理后端：四层概览、条目列表/详情与时间轴保鲜（只读 sample-vault）",
+    version="0.3.0",
+    description=(
+        "分层记忆治理后端：四层概览、条目列表/详情、时间轴保鲜、投喂判定与沙盒副本"
+        "（只读接口统一读沙盒，写接口只写沙盒，reset 后即样本原件）"
+    ),
+    lifespan=lifespan,
 )
 
 
 def get_vault_dir() -> Path:
-    """读取 vault 路径；每次请求现读环境变量，方便测试覆盖。"""
-    raw = os.environ.get("MEMLAYERS_VAULT")
-    return Path(raw).expanduser() if raw else _DEFAULT_VAULT
+    """当前读取的 vault 目录：统一为沙盒副本（每次请求现读环境变量）。"""
+    try:
+        return ensure_sandbox()
+    except SandboxError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _load_entries(today: date | None = None) -> list[MemoryEntry]:
@@ -148,6 +171,205 @@ def get_freshness(
             }
         )
     return {"at": target.isoformat(), "count": len(items), "items": items}
+
+
+# ---------- 段3：沙盒副本 ----------
+
+
+def _write_text(path: Path, text: str) -> None:
+    """统一 LF 写入，避免 Windows 上 CRLF 混入 frontmatter。"""
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+
+
+def _rel_target(sandbox: Path, rel: str) -> Path:
+    """把相对路径解析到沙盒内；越出沙盒直接 400（防路径穿越）。"""
+    root = sandbox.resolve()
+    target = (root / rel).resolve()
+    if target != root and root not in target.parents:
+        raise HTTPException(status_code=400, detail=f"目标路径越出沙盒：{rel}")
+    return target
+
+
+def _unique_target(sandbox: Path, rel: str) -> Path:
+    """目标已存在时追加 -2、-3 后缀，不覆盖已有笔记。"""
+    target = _rel_target(sandbox, rel)
+    if not target.exists():
+        return target
+    i = 2
+    while True:
+        cand = target.with_name(f"{target.stem}-{i}{target.suffix}")
+        if not cand.exists():
+            return cand
+        i += 1
+
+
+def _derive_title(content: str, title: str | None) -> str:
+    if title and title.strip():
+        return " ".join(title.split())[:60]
+    first = " ".join(content.strip().split())
+    return first[:24] or "未命名"
+
+
+def _write_new_entry(sandbox: Path, decision: Decision, content: str, title: str | None) -> str:
+    """把判定结果落成一篇沙盒笔记，返回相对沙盒的 posix 路径。"""
+    today = date.today()
+    target = _unique_target(sandbox, decision.target_path or "")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fm = ["---", f"tags: [{', '.join(decision.tags)}]", f"verified: {today.isoformat()}"]
+    if decision.volatility:
+        fm.append(f"volatility: {decision.volatility}")
+    if decision.shelf_life_days:
+        fm.append(f"shelf_life_days: {decision.shelf_life_days}")
+    fm.append("---")
+    body = "\n".join(fm) + f"\n\n# {_derive_title(content, title)}\n\n{content.strip()}\n"
+    _write_text(target, body)
+    return target.relative_to(sandbox.resolve()).as_posix()
+
+
+def _append_l0(sandbox: Path, content: str, today: date) -> str:
+    """L0 未满时把约束追加成 KERNEL.md 的一条列表项，返回相对沙盒路径。"""
+    target = _rel_target(sandbox, KERNEL_PATH)
+    line = f"- {content.strip()}"
+    if target.exists():
+        text = target.read_text(encoding="utf-8")
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += line + "\n"
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = f"---\ntags: [kernel]\nverified: {today.isoformat()}\n---\n\n# 内核记忆\n\n{line}\n"
+    _write_text(target, text)
+    return KERNEL_PATH
+
+
+def _l0_capacity(sandbox: Path, content: str) -> dict:
+    """L0 候选的容量判定与挤掉建议（只建议不自动挤）。"""
+    today = date.today()
+    entries = parse_vault(sandbox, today=today)
+    l0 = [e for e in entries if e.layer == Layer.L0]
+    kernel = next((e for e in l0 if e.id == KERNEL_PATH), None)
+    current = _chars_of(kernel) if kernel else 0
+    add = 1 + len(f"- {content.strip()}")  # 换行 + 新列表项
+    chars_after = current + add
+    full = chars_after > L0_KERNEL_LIMIT
+    info = {
+        "subitem": KERNEL_PATH,
+        "limit": L0_KERNEL_LIMIT,
+        "current_chars": current,
+        "chars_after": chars_after,
+        "full": full,
+    }
+    if full:
+        candidates = []
+        for e in l0:
+            age = (today - e.verified).days if e.verified else None
+            candidates.append(
+                {
+                    "id": e.id,
+                    "chars": _chars_of(e),
+                    "verified": e.verified.isoformat() if e.verified else None,
+                    "age_days": age,
+                }
+            )
+        # 挤掉建议：占用最大优先，并列时最久未验证优先（两者都要参考，仅建议不自动挤）
+        candidates.sort(
+            key=lambda c: (-c["chars"], -(c["age_days"] if c["age_days"] is not None else -1))
+        )
+        info["eviction"] = {
+            "auto_evict": False,
+            "policy": "占用最大且最久未验证：先按 chars 降序，并列再按 age_days 降序",
+            "suggested": candidates[0] if candidates else None,
+            "candidates": candidates,
+        }
+    return info
+
+
+@app.get("/sandbox")
+def get_sandbox() -> dict:
+    """沙盒状态：当前读取的是沙盒副本，源为只读原件。"""
+    sandbox = get_vault_dir()
+    entries = parse_vault(sandbox)
+    return {
+        "active": True,
+        "sandbox": sandbox.name,
+        "source": source_dir().name,
+        "entries": len(entries),
+        "read_mode": "sandbox",
+    }
+
+
+@app.post("/sandbox/reset")
+def post_sandbox_reset() -> dict:
+    """一键恢复：清空沙盒并从源重新复制，reset 后沙盒即样本原件。"""
+    try:
+        sandbox = reset_sandbox()
+    except SandboxError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    entries = parse_vault(sandbox)
+    return {
+        "reset": True,
+        "sandbox": sandbox.name,
+        "source": source_dir().name,
+        "entries": len(entries),
+    }
+
+
+# ---------- 段3：投喂判定 ----------
+
+
+class FeedRequest(BaseModel):
+    """POST /feed 请求体：content 必填；apply 为真才写沙盒。"""
+
+    content: str = Field(..., description="待投喂的文本")
+    title: str | None = Field(default=None, description="可选标题，用于生成文件名与标题行")
+    apply: bool = Field(default=False, description="为真时才写入沙盒；默认只判定不落盘")
+
+
+@app.post("/feed")
+def post_feed(req: FeedRequest) -> dict:
+    """投喂判定：规则引擎顺序命中即停，返回层级 + 理由 + 目标路径；apply=true 才写沙盒。"""
+    decision = classify(req.content, title=req.title)
+    sandbox = get_vault_dir()
+    result = {
+        "layer": decision.layer,
+        "kind": decision.kind,
+        "rule": decision.rule,
+        "reason": decision.reason,
+        "volatility": decision.volatility,
+        "shelf_life_days": decision.shelf_life_days,
+        "target_path": decision.target_path,
+        "tags": decision.tags,
+        "warnings": list(decision.warnings),
+        "apply_requested": req.apply,
+        "applied": False,
+        "written_path": None,
+        "l0": None,
+    }
+    blocked = False
+    if decision.layer == "L0":
+        info = _l0_capacity(sandbox, req.content)
+        result["l0"] = info
+        if info["full"]:
+            blocked = True
+            sug = (info.get("eviction") or {}).get("suggested")
+            sug_desc = f"{sug['id']}（{sug['chars']} 字符）" if sug else "无候选"
+            result["reason"] += (
+                f" L0 已满（{info['chars_after']}/{info['limit']}），建议挤掉 {sug_desc}；"
+                "不自动挤，需人工确认。"
+            )
+            if req.apply:
+                result["warnings"].append("L0 已满，未写入；请确认挤掉建议后再操作")
+
+    if req.apply and not blocked:
+        today = date.today()
+        if decision.layer == "L0":
+            result["written_path"] = _append_l0(sandbox, req.content, today)
+        else:
+            result["written_path"] = _write_new_entry(sandbox, decision, req.content, req.title)
+        result["applied"] = True
+
+    return result
 
 
 @app.get("/health")
