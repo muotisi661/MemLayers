@@ -1,0 +1,5 @@
+# M3 后端 API 依赖（Python 3.12）
+fastapi>=0.110
+uvicorn>=0.29
+# 测试用 TestClient 依赖
+httpx>=0.27
