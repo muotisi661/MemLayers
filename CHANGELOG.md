@@ -10,6 +10,7 @@
 - **非 loopback 启动闸门**：`MEMLAYERS_HOST` 不是 `127.0.0.1` / `localhost` / `::1` 且未设 `MEMLAYERS_TOKEN` 时，`python -m backend.app` 打印明确错误并以退出码 2 拒绝启动。
 - **测试**：新增 `tests/test_auth.py`（88 个用例全过），覆盖无头 401、对头 200、错头/畸形头 401、`/health` 与静态页豁免、启动闸门函数与 CLI 拒绝启动。
 - **文档**：README 新增「安全说明」，SECURITY-REVIEW.md 第一条 Medium 标注已修复。
+- **提交元数据清理**：重写 Git 历史，把 9 个 commit 的 author/committer 邮箱 `*@qq.com` 替换为 `muotisi661@users.noreply.github.com`（作者名、commit message、文件内容均不变，`HEAD` tree 不变）；tag `v0.1.0` 重打并 force push，Release 同步重建。SECURITY-REVIEW.md 第二条 Medium 标注已修复。
 
 ## v0.1.0 — 第一期 · 记忆层可视化
 

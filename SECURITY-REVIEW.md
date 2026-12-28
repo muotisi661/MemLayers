@@ -13,7 +13,7 @@
 **Status**
 
 1. **Fixed** — commit `5f29b33` (unreleased, after v0.1.0). Optional bearer-token auth via `MEMLAYERS_TOKEN` on all API routes (401 when missing/wrong; `/` and `GET /health` exempt), plus a startup gate that refuses non-loopback `MEMLAYERS_HOST` without a token (exit code 2). Verified by `tests/test_auth.py`; see README 「安全说明」 and CHANGELOG 「未发布」. Notes: the startup gate reads the `MEMLAYERS_HOST` environment variable used by `python -m backend.app`; launching via `uvicorn backend.app:app --host ...` bypasses the gate and expects the operator to set `MEMLAYERS_TOKEN`. `/docs` and `/openapi.json` expose only the API schema and are not token-protected.
-2. **Open** — unchanged.
+2. **Fixed** — Git history rewritten: author and committer email `3419…@qq.com` replaced with `muotisi661@users.noreply.github.com` across the 9 affected commits (author names, commit messages, and file contents unchanged; `HEAD` tree SHA unchanged). Tag `v0.1.0` was re-pointed to the rewritten commit and force-pushed, and the `v0.1.0` Release was re-created. Notes: pre-rewrite commit hashes (including `7220685`) no longer exist on the remote; copies already fetched or cached by others are outside our control (see Recommendations).
 
 ## Recommendations
 
