@@ -146,13 +146,19 @@ def test_apply_rewrites_sandbox_and_reset_restores():
 
 
 def test_apply_preserves_line_endings():
-    """样本文件是 CRLF，apply 改写后仍保持原行尾，不整文件换行符翻转。"""
+    """apply 改写后保持原文件行尾（Windows 检出 CRLF / Linux 检出 LF 都不翻转）。"""
+    src_raw = (SAMPLE_VAULT / OLD_ID).read_bytes()
+    is_crlf = src_raw.count(b"\r\n") == src_raw.count(b"\n") > 0
+    orig_eol = "\r\n" if is_crlf else "\n"
     client.post("/dream/apply", json={})
     raw = (_sandbox() / OLD_ID).read_bytes()
     text = raw.decode("utf-8")
-    assert NEW_SENTENCE + "\r\n" in text
-    # 每一行都以 CRLF 结束（没有混入 LF-only 行）
-    assert raw.count(b"\n") == raw.count(b"\r\n") > 0
+    assert NEW_SENTENCE + orig_eol in text
+    # 全文行尾一致，没有混入另一种换行符
+    if is_crlf:
+        assert raw.count(b"\n") == raw.count(b"\r\n") > 0
+    else:
+        assert b"\r\n" not in raw
 
 
 def test_apply_no_conflict_is_noop():
