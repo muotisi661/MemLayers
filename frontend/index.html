@@ -366,6 +366,70 @@
   .muted { color: var(--muted); font-size: 13px; }
   .error { color: var(--stale); font-size: 13px; }
 
+  /* 投喂判定：输入框 + 四类示例 + 判定/写入/重置 */
+  .feed-panel { padding: 22px 24px 22px; }
+  .feed-examples { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .example-btn {
+    font: inherit; font-size: 12px; color: var(--muted); cursor: pointer;
+    padding: 5px 12px; border-radius: 99px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .03);
+  }
+  .example-btn:hover { color: var(--text); border-color: rgba(255, 255, 255, .22); }
+  .example-kind { color: var(--faint); font-size: 11px; margin-right: 4px; }
+  #feed-input {
+    width: 100%; min-height: 66px; resize: vertical;
+    font: inherit; font-size: 13.5px; line-height: 1.6; color: var(--text);
+    padding: 12px 14px; border-radius: 12px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .28);
+  }
+  #feed-input:focus-visible { outline: 1px solid rgba(52, 211, 153, .55); outline-offset: 1px; }
+  .feed-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  .btn {
+    font: inherit; font-size: 12.5px; cursor: pointer;
+    padding: 7px 16px; border-radius: 99px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .04); color: var(--text);
+  }
+  .btn:hover { border-color: rgba(255, 255, 255, .22); }
+  .btn.primary {
+    background: var(--emerald); color: #0a0b0d;
+    border-color: transparent; font-weight: 500;
+  }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .feed-feedback { margin: 0; font-size: 12.5px; color: var(--emerald); }
+  .feed-feedback.error { color: var(--stale); }
+  .feed-feedback[hidden] { display: none; }
+  .feed-result {
+    margin-top: 16px; padding: 16px 18px; border-radius: 12px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .22);
+  }
+  .feed-result[hidden] { display: none; }
+  .feed-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px 18px;
+  }
+  .feed-kv .k {
+    font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--faint);
+  }
+  .feed-kv .v { font-size: 13px; color: var(--text); font-variant-numeric: tabular-nums; word-break: break-all; }
+  .feed-kv .v.mono { font-family: var(--mono); font-size: 12.5px; }
+  .layer-badge {
+    display: inline-flex; align-items: center;
+    font-size: 12px; font-weight: 500; letter-spacing: .04em;
+    padding: 2px 9px; border-radius: 99px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .05);
+  }
+  .layer-badge.L0 { color: var(--l0); border-color: rgba(245, 185, 66, .45); }
+  .layer-badge.L1 { color: var(--l1); border-color: rgba(124, 196, 248, .45); }
+  .layer-badge.L2 { color: var(--l2); border-color: rgba(181, 140, 245, .45); }
+  .layer-badge.L3 { color: var(--l3); border-color: rgba(154, 163, 173, .45); }
+  .layer-badge.inbox { color: var(--muted); border-style: dashed; }
+  .feed-reason { margin: 12px 0 0; font-size: 12.5px; color: var(--muted); }
+  .feed-inbox-note {
+    margin: 8px 0 0; padding: 10px 12px; border-radius: 10px;
+    border: 1px dashed var(--hair); background: rgba(255, 255, 255, .02);
+    font-size: 12.5px; color: var(--muted);
+  }
+
   @media (max-width: 960px) {
     .layers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
@@ -499,6 +563,35 @@
     <div class="empty" id="mem-empty" hidden>暂无条目</div>
   </section>
 
+  <section class="glass feed-panel" id="feed" data-anchor="feed">
+    <div class="panel-head">
+      <h2>投喂判定</h2>
+      <span class="filter-note">POST /feed 只判定不落盘；「写入沙盒」才写进 .sandbox/vault</span>
+    </div>
+    <div class="feed-examples" data-anchor="feed-examples">
+      <button class="example-btn" type="button" data-example="perishable" data-text="本地端口是 8080">
+        <span class="example-kind">易腐</span>本地端口是 8080
+      </button>
+      <button class="example-btn" type="button" data-example="constraint" data-text="以后一律用中文回复">
+        <span class="example-kind">约束</span>以后一律用中文回复
+      </button>
+      <button class="example-btn" type="button" data-example="procedure" data-text="升级前先备份再验证">
+        <span class="example-kind">流程</span>升级前先备份再验证
+      </button>
+      <button class="example-btn" type="button" data-example="unknown" data-text="嗯？">
+        <span class="example-kind">判不了</span>嗯？
+      </button>
+    </div>
+    <textarea id="feed-input" data-anchor="feed-input" placeholder="输入要投喂的一句话，或点上面示例填入…" aria-label="投喂内容"></textarea>
+    <div class="feed-actions">
+      <button class="btn primary" id="feed-judge" data-anchor="feed-judge" type="button">判定</button>
+      <button class="btn" id="feed-apply" data-anchor="feed-apply" type="button">写入沙盒</button>
+      <button class="btn" id="sandbox-reset" data-anchor="sandbox-reset" type="button">重置沙盒</button>
+      <p class="feed-feedback" id="feed-feedback" data-anchor="feed-feedback" hidden></p>
+    </div>
+    <div class="feed-result" id="feed-result" data-anchor="feed-result" hidden></div>
+  </section>
+
   <section class="glass detail-panel" id="detail" data-anchor="detail" hidden>
     <div id="detail-body"></div>
   </section>
@@ -556,6 +649,27 @@
       return fetch(url).then(function (res) {
         if (!res.ok) throw new Error(res.status + ' ' + url);
         return res.json();
+      });
+    }
+
+    /* POST JSON：非 2xx 时取后端 detail 作为错误信息，不吞错 */
+    function postJSON(url, body) {
+      var opts = { method: 'POST' };
+      if (body !== undefined) {
+        opts.headers = { 'Content-Type': 'application/json' };
+        opts.body = JSON.stringify(body);
+      }
+      return fetch(url, opts).then(function (res) {
+        return res.text().then(function (txt) {
+          var data = null;
+          if (txt) { try { data = JSON.parse(txt); } catch (e) { data = null; } }
+          if (!res.ok) {
+            var detail = data && data.detail;
+            if (detail && typeof detail !== 'string') detail = JSON.stringify(detail);
+            throw new Error(detail || (res.status + ' ' + url));
+          }
+          return data;
+        });
       });
     }
 
@@ -783,6 +897,125 @@
       });
     }
 
+    /* 投喂闭环：/feed 判定与写入、/sandbox/reset 重置，写后刷新四层板/条目表/保鲜计数 */
+    function refreshData() {
+      return Promise.all([
+        loadLayers(),
+        loadMemories(),
+        loadFreshness(state.at || todayIso())
+      ]);
+    }
+
+    function setFeedback(text, isError) {
+      var el = $('#feed-feedback');
+      if (!el) return;
+      el.hidden = !text;
+      el.textContent = text || '';
+      el.classList.toggle('error', !!isError);
+    }
+
+    function setFeedBusy(busy) {
+      ['#feed-judge', '#feed-apply', '#sandbox-reset'].forEach(function (sel) {
+        var el = document.querySelector(sel);
+        if (el) el.disabled = busy;
+      });
+    }
+
+    function feedContent() {
+      return ($('#feed-input').value || '').trim();
+    }
+
+    function renderFeedResult(d) {
+      var box = $('#feed-result');
+      var isInbox = d.layer === 'inbox';
+      var layerLabel = isInbox ? 'inbox（待归并）' : d.layer;
+      var vol = d.volatility || '—';
+      var shelf = d.shelf_life_days != null ? d.shelf_life_days + ' 天' : '—';
+      var writeText = d.applied
+        ? '已写入 ' + (d.written_path || '沙盒')
+        : (d.apply_requested ? '未写入（见 warnings）' : '仅判定，未写入');
+      var l0Html = '';
+      if (d.l0) {
+        l0Html = '<div class="feed-kv"><div class="k">L0 容量</div><div class="v">' +
+          fmt(d.l0.chars_after) + ' / ' + fmt(d.l0.limit) +
+          (d.l0.full ? '（已满，不自动挤）' : '（可写入）') + '</div></div>';
+      }
+      var warns = d.warnings || [];
+      box.innerHTML =
+        '<div class="feed-grid">' +
+          '<div class="feed-kv"><div class="k">判定层级</div><div class="v"><span class="layer-badge ' + esc(d.layer) + '">' + esc(layerLabel) + '</span></div></div>' +
+          '<div class="feed-kv"><div class="k">volatility / 保鲜</div><div class="v">' + esc(vol) + ' · ' + esc(shelf) + '</div></div>' +
+          '<div class="feed-kv"><div class="k">目标路径</div><div class="v mono">' + esc(d.target_path || '—') + '</div></div>' +
+          '<div class="feed-kv"><div class="k">写入状态</div><div class="v">' + esc(writeText) + '</div></div>' +
+          l0Html +
+        '</div>' +
+        '<p class="feed-reason">理由：' + esc(d.reason || '—') + '</p>' +
+        (isInbox
+          ? '<p class="feed-inbox-note">判不了的内容不硬塞层，进 inbox 待归并；确认写入后落在 ' +
+            esc(d.target_path || 'inbox/') + '。</p>'
+          : '') +
+        (warns.length
+          ? '<div class="warnings"><div class="warnings-title">warnings（' + warns.length + '）</div><ul>' +
+            warns.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul></div>'
+          : '');
+      box.hidden = false;
+      box.dataset.layer = d.layer;
+      box.dataset.applied = d.applied ? 'true' : 'false';
+    }
+
+    function doFeedJudge() {
+      var content = feedContent();
+      if (!content) {
+        setFeedback('先输入要投喂的内容，或点上方示例填入', true);
+        return;
+      }
+      setFeedback('');
+      setFeedBusy(true);
+      postJSON('/feed', { content: content, apply: false }).then(function (d) {
+        renderFeedResult(d);
+        setFeedback('已判定归 ' + d.layer + '（尚未写入），确认后可点「写入沙盒」', false);
+      }).catch(function (err) {
+        setFeedback('判定失败：' + err.message, true);
+      }).finally(function () { setFeedBusy(false); });
+    }
+
+    function doFeedApply() {
+      var content = feedContent();
+      if (!content) {
+        setFeedback('先输入要投喂的内容，或点上方示例填入', true);
+        return;
+      }
+      setFeedback('');
+      setFeedBusy(true);
+      postJSON('/feed', { content: content, apply: true }).then(function (d) {
+        renderFeedResult(d);
+        if (!d.applied) {
+          var why = (d.warnings && d.warnings[0]) || '后端未应用写入';
+          setFeedback('未写入：' + why, true);
+          return null;
+        }
+        return refreshData().then(function () {
+          setFeedback('已写入沙盒：' + (d.written_path || '') + '（仅沙盒副本，样本原件未改动）', false);
+        });
+      }).catch(function (err) {
+        setFeedback('写入失败：' + err.message, true);
+      }).finally(function () { setFeedBusy(false); });
+    }
+
+    function doSandboxReset() {
+      setFeedback('');
+      setFeedBusy(true);
+      postJSON('/sandbox/reset').then(function (d) {
+        return refreshData().then(function () {
+          var box = $('#feed-result');
+          if (box) box.hidden = true;
+          setFeedback('沙盒已重置：清除全部写入，恢复初始 ' + d.entries + ' 条（样本原件零改动）', false);
+        });
+      }).catch(function (err) {
+        setFeedback('重置失败：' + err.message, true);
+      }).finally(function () { setFeedBusy(false); });
+    }
+
     /* 指针跟随高光：更新 --mx / --my */
     document.addEventListener('pointermove', function (e) {
       var el = e.target && e.target.closest ? e.target.closest('.glass') : null;
@@ -830,6 +1063,23 @@
           });
         });
       }
+
+      /* 投喂区：示例填入输入框 + 判定/写入/重置按钮 */
+      document.querySelectorAll('.example-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var input = $('#feed-input');
+          if (!input) return;
+          input.value = btn.dataset.text || btn.textContent.trim();
+          setFeedback('');
+          input.focus();
+        });
+      });
+      var judgeBtn = $('#feed-judge');
+      if (judgeBtn) judgeBtn.addEventListener('click', doFeedJudge);
+      var applyBtn = $('#feed-apply');
+      if (applyBtn) applyBtn.addEventListener('click', doFeedApply);
+      var sandboxBtn = $('#sandbox-reset');
+      if (sandboxBtn) sandboxBtn.addEventListener('click', doSandboxReset);
     }
 
     function init() {

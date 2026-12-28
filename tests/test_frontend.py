@@ -85,3 +85,39 @@ def test_index_has_layer_filter_controls():
     # 4 层玻璃板 + 全部按钮均带 aria-pressed，选中态用 selected 样式
     assert html.count('aria-pressed=') >= 5
     assert "layer-card.selected" in html
+
+
+def test_index_has_feed_controls_and_examples():
+    """段3：投喂区锚点、四类示例按钮与输入框/判定/写入/重置控件。"""
+    html = client.get("/").text
+    assert 'data-anchor="feed"' in html
+    assert 'data-anchor="feed-input"' in html
+    assert 'id="feed-input"' in html
+    assert 'id="feed-judge"' in html
+    assert 'id="feed-apply"' in html
+    assert 'id="sandbox-reset"' in html
+    assert 'data-anchor="feed-result"' in html
+    assert 'id="feed-feedback"' in html
+    # 四类示例：易腐 / 约束 / 流程 / 判不了
+    for kind in ("perishable", "constraint", "procedure", "unknown"):
+        assert f'data-example="{kind}"' in html
+    for text in ("本地端口是 8080", "以后一律用中文回复", "升级前先备份再验证", "嗯？"):
+        assert text in html
+
+
+def test_index_wires_feed_and_reset_apis():
+    """段3：前端按 M3 契约调 POST /feed（含 apply 字段与 inbox 说明）和 /sandbox/reset。"""
+    html = client.get("/").text
+    assert "'/feed'" in html or '"/feed"' in html
+    assert "'/sandbox/reset'" in html or '"/sandbox/reset"' in html
+    assert "apply: false" in html
+    assert "apply: true" in html
+    # 判不了进 inbox 的说明文案
+    assert "inbox" in html
+    assert "待归并" in html
+    # 写后刷新四层板/条目表/保鲜计数；错误信息不吞
+    assert "method: 'POST'" in html
+    assert "detail" in html
+    assert "loadLayers()" in html
+    assert "loadMemories()" in html
+    assert "loadFreshness(" in html
