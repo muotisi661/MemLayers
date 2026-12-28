@@ -20,7 +20,7 @@ A personal AI agent system with layered memory governance — local-model driven
 
 ## 路线图
 
-- **第一期 · 记忆层可视化**（进行中）：四层流转、保鲜衰减时间轴、dream 归并 diff、投喂判定交互
+- **第一期 · 记忆层可视化**（已完成）：四层流转、保鲜衰减时间轴、dream 归并 diff、投喂判定交互 —— M4 可视化前端已收口（静态托管 + 四层玻璃板 + 时间轴筛选 + 投喂闭环 + dream 演示）
 - **第二期 · 本地 RAG 问答**：混合检索 + 本地模型回答 + 强制引用溯源，带自建评估集
 - **第三期 · 内容摄入流水线**：视频转录/网页文章自动提炼入库，去重与冲突检测
 
@@ -40,7 +40,32 @@ python -m backend.app
 # 等价写法：uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```
 
-启动后打开 `http://127.0.0.1:8000/docs` 看 OpenAPI；`GET /health` 是连通性探针。
+启动后打开 `http://127.0.0.1:8000` 即见可视化前端（单页、无构建、无外部 CDN，离线可开）；`http://127.0.0.1:8000/docs` 看 OpenAPI；`GET /health` 是连通性探针。
+
+## 页面功能一览
+
+打开 `http://127.0.0.1:8000` 后，从上到下依次是：
+
+- **顶部状态行**：沙盒模式提示（所有写入只落 `.sandbox/vault`，样本原件不改）。
+- **hero 记忆总量**：条数 / 字符数，由 `GET /layers` 现算。
+- **四层玻璃板**：L0/L1/L2/L3 各层的职责、条目数、字符量与 L0 双配额条（KERNEL 2200 / user 1375）；点击玻璃板可按层筛选下方条目表（再点取消）。
+- **保鲜时间轴**：拖动日期滑杆（-30 ~ +180 天）调 `GET /freshness?at=`，条目档位（新鲜/临期/过期/缺 verified）与四档计数随基准日现算。
+- **记忆条目与详情**：表格展示标题/路径/标签/verified/保鲜，点击行展开正文与 warnings。
+- **投喂判定**：输入一句话或点四类示例（易腐/约束/流程/判不了）→「判定」调 `POST /feed` 只给结论不落盘 →「写入沙盒」才落盘 →「重置沙盒」调 `POST /sandbox/reset` 恢复初始。
+- **dream 归并**：点「预览归并」调 `POST /dream/preview` 显示 diff（旧句红删线、新句绿、受影响文件与 verified 更新说明；无冲突时显示明确空状态）→「应用到沙盒」调 `POST /dream/apply` 只写沙盒并刷新四层板/条目表/保鲜计数 → 再次预览应显示无冲突 → 重置沙盒后冲突对恢复。
+- **移动端与无障碍**：390px 宽单列不溢出；键盘焦点可见；尊重 `prefers-reduced-motion`。
+
+## 页面截图（占位）
+
+> 截图待补：下方为占位说明，仓库暂不预置图片；本地启动后按清单自行截取并替换。
+
+| 位置 | 内容 | 建议文件名 |
+|---|---|---|
+| 概览 | hero 总量 + 四层玻璃板 + L0 双配额条 | `docs/screenshots/overview.png`（待补） |
+| 保鲜时间轴 | 滑杆调日期与四档计数随动 | `docs/screenshots/timeline.png`（待补） |
+| 投喂判定 | 判定结果与写入沙盒闭环 | `docs/screenshots/feed.png`（待补） |
+| dream 归并 | diff 旧句红删线/新句绿 + verified 更新说明 | `docs/screenshots/dream-diff.png`（待补） |
+| 移动端 | 390px 宽布局 | `docs/screenshots/mobile.png`（待补） |
 
 ### 环境变量
 

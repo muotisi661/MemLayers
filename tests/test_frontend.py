@@ -121,3 +121,44 @@ def test_index_wires_feed_and_reset_apis():
     assert "loadLayers()" in html
     assert "loadMemories()" in html
     assert "loadFreshness(" in html
+
+
+def test_index_has_dream_controls_and_empty_state():
+    """段4：dream 区锚点：预览归并 / 应用到沙盒 / 结果与反馈容器、无冲突空状态。"""
+    html = client.get("/").text
+    assert 'data-anchor="dream"' in html
+    assert 'id="dream-preview"' in html
+    assert 'id="dream-apply"' in html
+    assert 'data-anchor="dream-result"' in html
+    assert 'id="dream-feedback"' in html
+    assert "预览归并" in html
+    assert "应用到沙盒" in html
+    # 无冲突时的明确空状态文案
+    assert "dream-empty" in html
+    assert "当前无冲突" in html
+
+
+def test_index_wires_dream_apis_and_diff_styles():
+    """段4：调 /dream/preview 与 /dream/apply，diff 旧句红删线、新句绿、影响文件与 verified 说明。"""
+    html = client.get("/").text
+    assert "'/dream/preview'" in html or '"/dream/preview"' in html
+    assert "'/dream/apply'" in html or '"/dream/apply"' in html
+    # diff 样式：旧句红色删除线 / 新句绿色
+    assert "diff-del" in html and "line-through" in html
+    assert "diff-add" in html
+    # 受影响文件 + verified 更新前后说明
+    assert "受影响文件" in html
+    assert "verified_before" in html and "verified_after" in html
+    # 应用后刷新四层板/条目表/保鲜计数，并同步已展开的详情
+    assert "refreshData()" in html
+    assert "loadDetail(" in html
+
+
+def test_index_respects_reduced_motion_and_visible_focus():
+    """段4 视觉打磨：偏好减少动效时不播过渡动画；按钮/输入框键盘焦点可见。"""
+    html = client.get("/").text
+    assert "prefers-reduced-motion: reduce" in html
+    assert "button:focus-visible" in html
+    # 移动端不溢出的防线：窄屏单列 + 长文本可断行
+    assert "max-width: 520px" in html
+    assert "overflow-wrap: anywhere" in html

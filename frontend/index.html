@@ -430,6 +430,64 @@
     font-size: 12.5px; color: var(--muted);
   }
 
+  /* dream 归并演示 */
+  .dream-panel { padding: 22px 24px 22px; }
+  .dream-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .dream-feedback { margin: 0; font-size: 12.5px; color: var(--emerald); }
+  .dream-feedback.error { color: var(--stale); }
+  .dream-feedback[hidden] { display: none; }
+  .dream-result {
+    margin-top: 16px; padding: 16px 18px; border-radius: 12px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .22);
+  }
+  .dream-result[hidden] { display: none; }
+  .dream-file + .dream-file { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--hair); }
+  .dream-file-head { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 4px; }
+  .dream-path { font-family: var(--mono); font-size: 12px; color: var(--text); word-break: break-all; }
+  .dream-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .dream-pair { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12.5px; color: var(--muted); }
+  .dream-reason { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); }
+  .diff {
+    margin-top: 10px; border-radius: 10px; border: 1px solid var(--hair);
+    background: rgba(0, 0, 0, .3); overflow: hidden;
+  }
+  .diff-line {
+    display: flex; gap: 8px; padding: 7px 12px;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.6;
+    word-break: break-word; overflow-wrap: anywhere;
+  }
+  .diff-line + .diff-line { border-top: 1px solid rgba(255, 255, 255, .05); }
+  .diff-mark { flex: none; width: 12px; color: var(--faint); user-select: none; }
+  .diff-text { min-width: 0; }
+  .diff-del .diff-text { color: #fca5a5; text-decoration: line-through; text-decoration-color: rgba(248, 113, 113, .75); }
+  .diff-del { background: rgba(248, 113, 113, .09); }
+  .diff-add { background: rgba(52, 211, 153, .09); }
+  .diff-add .diff-text { color: #86efac; }
+  .diff-hunk { color: var(--faint); font-size: 11.5px; }
+  .dream-empty {
+    padding: 14px 16px; border-radius: 10px;
+    border: 1px dashed var(--hair); background: rgba(255, 255, 255, .02);
+    font-size: 13px; color: var(--muted);
+  }
+
+  /* 键盘焦点可见（按钮/输入框/滑杆） */
+  button:focus-visible, textarea:focus-visible, input:focus-visible {
+    outline: 2px solid var(--emerald); outline-offset: 2px;
+  }
+  #feed-input:focus-visible { outline-offset: 1px; }
+
+  /* 尊重 prefers-reduced-motion：关闭位移与过渡动画 */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: .01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: .01ms !important;
+      scroll-behavior: auto !important;
+    }
+    .layer-card:hover, .layer-card.selected { transform: none; }
+    .glass::after { transition: none; }
+  }
+
   @media (max-width: 960px) {
     .layers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
@@ -441,7 +499,12 @@
   }
   @media (max-width: 520px) {
     .layers { grid-template-columns: 1fr; }
-    .table-panel, .detail-panel { padding: 18px 16px; }
+    .table-panel, .detail-panel, .timeline-panel, .feed-panel, .dream-panel { padding: 18px 16px; }
+    .status { font-size: 11px; max-width: 100%; }
+    .slider-row { gap: 8px; }
+    .filter-bar { align-items: flex-start; }
+    .feed-actions .btn, .dream-actions .btn { flex: 1 1 auto; }
+    .diff-line { padding: 6px 10px; font-size: 12px; }
   }
 </style>
 </head>
@@ -590,6 +653,19 @@
       <p class="feed-feedback" id="feed-feedback" data-anchor="feed-feedback" hidden></p>
     </div>
     <div class="feed-result" id="feed-result" data-anchor="feed-result" hidden></div>
+  </section>
+
+  <section class="glass dream-panel" id="dream" data-anchor="dream">
+    <div class="panel-head">
+      <h2>dream 归并</h2>
+      <span class="filter-note">POST /dream/preview 只预览不落盘；「应用到沙盒」只写 .sandbox/vault，样本原件不改</span>
+    </div>
+    <div class="dream-actions">
+      <button class="btn primary" id="dream-preview" data-anchor="dream-preview" type="button">预览归并</button>
+      <button class="btn" id="dream-apply" data-anchor="dream-apply" type="button">应用到沙盒</button>
+      <p class="dream-feedback" id="dream-feedback" data-anchor="dream-feedback" hidden></p>
+    </div>
+    <div class="dream-result" id="dream-result" data-anchor="dream-result" hidden></div>
   </section>
 
   <section class="glass detail-panel" id="detail" data-anchor="detail" hidden>
@@ -858,13 +934,17 @@
     function openDetail(id, row) {
       document.querySelectorAll('.mem-row.active').forEach(function (r) { r.classList.remove('active'); });
       if (row) row.classList.add('active');
+      return loadDetail(id, true);
+    }
+
+    function loadDetail(id, scroll) {
       state.detailId = id;
       var panel = $('#detail');
       panel.hidden = false;
       panel.dataset.state = 'loading';
-      $('#detail-body').innerHTML = '<p class="muted">加载中…</p>';
+      if (scroll) $('#detail-body').innerHTML = '<p class="muted">加载中…</p>';
       var url = '/memories/' + id.split('/').map(encodeURIComponent).join('/');
-      getJSON(url).then(function (d) {
+      return getJSON(url).then(function (d) {
         if (state.detailId !== id) return;  // 期间已切换到别的条目
         var warns = d.warnings || [];
         var f = state.fresh[id];
@@ -890,11 +970,15 @@
           '<pre class="detail-content">' + esc(d.content) + '</pre>' +
           warnHtml;
         panel.dataset.state = 'ready';
-        panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (scroll) panel.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
       }).catch(function (err) {
         $('#detail-body').innerHTML = '<p class="error">加载失败：' + esc(err.message) + '</p>';
         panel.dataset.state = 'error';
       });
+    }
+
+    function reducedMotion() {
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     }
 
     /* 投喂闭环：/feed 判定与写入、/sandbox/reset 重置，写后刷新四层板/条目表/保鲜计数 */
@@ -903,7 +987,10 @@
         loadLayers(),
         loadMemories(),
         loadFreshness(state.at || todayIso())
-      ]);
+      ]).then(function () {
+        /* 已展开的详情同步刷新（如 dream 归并后 KERNEL 可见新端口） */
+        if (state.detailId) return loadDetail(state.detailId, false);
+      });
     }
 
     function setFeedback(text, isError) {
@@ -1004,16 +1091,172 @@
 
     function doSandboxReset() {
       setFeedback('');
+      setDreamFeedback('');
       setFeedBusy(true);
+      setDreamBusy(true);
       postJSON('/sandbox/reset').then(function (d) {
         return refreshData().then(function () {
           var box = $('#feed-result');
           if (box) box.hidden = true;
+          var dbox = $('#dream-result');
+          if (dbox) {
+            dbox.hidden = true;
+            dbox.innerHTML = '';
+            dbox.dataset.conflict = 'false';
+            dbox.dataset.applied = 'false';
+          }
           setFeedback('沙盒已重置：清除全部写入，恢复初始 ' + d.entries + ' 条（样本原件零改动）', false);
+          setDreamFeedback('沙盒已重置：dream 冲突对已恢复，可重新「预览归并」查看 diff', false);
         });
       }).catch(function (err) {
         setFeedback('重置失败：' + err.message, true);
-      }).finally(function () { setFeedBusy(false); });
+      }).finally(function () {
+        setFeedBusy(false);
+        setDreamBusy(false);
+      });
+    }
+
+    /* dream 归并演示：预览 diff → 应用到沙盒 → 再次预览应为无冲突；reset 后冲突恢复 */
+    function setDreamFeedback(text, isError) {
+      var el = $('#dream-feedback');
+      if (!el) return;
+      el.hidden = !text;
+      el.textContent = text || '';
+      el.classList.toggle('error', !!isError);
+    }
+
+    function setDreamBusy(busy) {
+      ['#dream-preview', '#dream-apply'].forEach(function (sel) {
+        var el = document.querySelector(sel);
+        if (el) el.disabled = busy;
+      });
+    }
+
+    /* unified diff 渲染：旧句红删线、新句绿、hunk 头弱化 */
+    function renderDiff(diffText) {
+      var lines = String(diffText || '').split('\n');
+      var html = lines.map(function (line) {
+        if (line.indexOf('---') === 0 || line.indexOf('+++') === 0) return '';
+        if (line.indexOf('@@') === 0) {
+          return '<div class="diff-line"><span class="diff-mark">·</span>' +
+            '<span class="diff-text diff-hunk">' + esc(line) + '</span></div>';
+        }
+        if (line.charAt(0) === '-') {
+          return '<div class="diff-line diff-del"><span class="diff-mark">−</span>' +
+            '<span class="diff-text">' + esc(line.slice(1)) + '</span></div>';
+        }
+        if (line.charAt(0) === '+') {
+          return '<div class="diff-line diff-add"><span class="diff-mark">+</span>' +
+            '<span class="diff-text">' + esc(line.slice(1)) + '</span></div>';
+        }
+        if (line.charAt(0) === ' ') {
+          return '<div class="diff-line"><span class="diff-mark"> </span>' +
+            '<span class="diff-text">' + esc(line.slice(1)) + '</span></div>';
+        }
+        return '<div class="diff-line"><span class="diff-mark"></span>' +
+          '<span class="diff-text">' + esc(line) + '</span></div>';
+      }).join('');
+      return '<div class="diff">' + html + '</div>';
+    }
+
+    function renderDreamResult(d) {
+      var box = $('#dream-result');
+      box.hidden = false;
+      box.dataset.conflict = d.conflict ? 'true' : 'false';
+      box.dataset.applied = d.applied ? 'true' : 'false';
+      var warns = d.warnings || [];
+      var warnHtml = warns.length
+        ? '<div class="warnings"><div class="warnings-title">warnings（' + warns.length + '）</div><ul>' +
+          warns.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul></div>'
+        : '';
+
+      if (!d.conflict || !(d.rewrites || []).length) {
+        box.innerHTML = '<div class="dream-empty">当前无冲突：未发现端口值不一致的冲突对，无需归并（' +
+          esc(d.applied ? '归并已应用到沙盒' : '仅预览，未落盘') + '）。</div>' + warnHtml;
+        return;
+      }
+
+      var pairHtml = (d.rewrites || []).map(function (r) {
+        return '<div class="dream-pair">' +
+          '<span class="chip">' + esc(r.kind) + ' 冲突</span>' +
+          '<span>' + esc(r.old_value) + ' → ' + esc(r.new_value) + '</span>' +
+          '<span class="dream-path">' + esc(r.target_id) + ' ← ' + esc(r.source_id) + '</span>' +
+        '</div>';
+      }).join('');
+
+      var filesHtml = (d.files || []).map(function (f) {
+        var rw = (d.rewrites || []).filter(function (r) { return r.target_id === f.path; });
+        var metaHtml = rw.map(function (r) {
+          var changed = r.verified_before && r.verified_after && r.verified_before !== r.verified_after;
+          return '<span class="chip">verified ' + esc(r.verified_before || '—') + ' → ' +
+            esc(r.verified_after || '—') + (changed ? '（更新）' : '（不变）') + '</span>';
+        }).join('');
+        var reasonHtml = rw.map(function (r) {
+          return '<p class="dream-reason">' + esc(r.reason) + '</p>';
+        }).join('');
+        return '<div class="dream-file">' +
+          '<div class="dream-file-head"><span class="chip">受影响文件</span>' +
+            '<span class="dream-path">' + esc(f.path) + '</span></div>' +
+          renderDiff(f.diff) +
+          (metaHtml ? '<div class="dream-meta">' + metaHtml + '</div>' : '') +
+          reasonHtml +
+        '</div>';
+      }).join('');
+
+      var changedHtml = '';
+      if (d.applied) {
+        changedHtml = '<p class="dream-reason">已写入沙盒 ' +
+          esc((d.receipt && d.receipt.sandbox) || '') + '，改动 ' +
+          esc(d.receipt ? d.receipt.changed_count : (d.changed_files || []).length) +
+          ' 个文件（样本原件未改动）。</p>' +
+          (d.changed_files || []).map(function (c) {
+            return '<div class="dream-file">' +
+              '<div class="dream-file-head"><span class="chip">改后片段</span>' +
+                '<span class="dream-path">' + esc(c.path) + '</span></div>' +
+              '<pre class="detail-content">' + esc(c.after_snippet || '') + '</pre>' +
+            '</div>';
+          }).join('');
+      }
+
+      box.innerHTML =
+        '<div class="dream-meta">' + pairHtml + '</div>' +
+        filesHtml +
+        changedHtml +
+        warnHtml;
+    }
+
+    function doDreamPreview() {
+      setDreamFeedback('');
+      setDreamBusy(true);
+      postJSON('/dream/preview', {}).then(function (d) {
+        renderDreamResult(d);
+        if (d.conflict) {
+          var r = (d.rewrites || [])[0] || {};
+          setDreamFeedback('发现冲突：' + (r.target_id || '') + ' 的 ' + (r.old_value || '') + ' → ' +
+            (r.new_value || '') + '（仅预览，未落盘）；确认后点「应用到沙盒」', false);
+        } else {
+          setDreamFeedback('当前无冲突：未发现端口值不一致的冲突对（仅预览，未落盘）', false);
+        }
+      }).catch(function (err) {
+        setDreamFeedback('预览失败：' + err.message, true);
+      }).finally(function () { setDreamBusy(false); });
+    }
+
+    function doDreamApply() {
+      setDreamFeedback('');
+      setDreamBusy(true);
+      postJSON('/dream/apply', {}).then(function (d) {
+        renderDreamResult(d);
+        if (!d.applied) {
+          setDreamFeedback(d.message || '未发现可应用的冲突改写', false);
+          return null;
+        }
+        return refreshData().then(function () {
+          setDreamFeedback('已应用归并：' + (d.message || '') + '；可再次「预览归并」确认无冲突', false);
+        });
+      }).catch(function (err) {
+        setDreamFeedback('应用失败：' + err.message, true);
+      }).finally(function () { setDreamBusy(false); });
     }
 
     /* 指针跟随高光：更新 --mx / --my */
@@ -1080,6 +1323,12 @@
       if (applyBtn) applyBtn.addEventListener('click', doFeedApply);
       var sandboxBtn = $('#sandbox-reset');
       if (sandboxBtn) sandboxBtn.addEventListener('click', doSandboxReset);
+
+      /* dream 区：预览归并 / 应用到沙盒 */
+      var dreamPreviewBtn = $('#dream-preview');
+      if (dreamPreviewBtn) dreamPreviewBtn.addEventListener('click', doDreamPreview);
+      var dreamApplyBtn = $('#dream-apply');
+      if (dreamApplyBtn) dreamApplyBtn.addEventListener('click', doDreamApply);
     }
 
     function init() {
