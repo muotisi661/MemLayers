@@ -18,6 +18,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from .dream import build_plan, plan_to_dict, snippet_after
@@ -457,6 +458,16 @@ def post_dream_apply(req: DreamRequest | None = None) -> dict:
 def health() -> JSONResponse:
     """连通性探针。"""
     return JSONResponse({"status": "ok"})
+
+
+# ---------- M4 段1：前端静态托管（单页无构建；API 路由先注册，优先于静态挂载匹配） ----------
+
+_FRONTEND_DIR = _REPO_ROOT / "frontend"
+app.mount(
+    "/",
+    StaticFiles(directory=_FRONTEND_DIR, html=True, check_dir=False),
+    name="frontend",
+)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MemLayers · 分层记忆可视化</title>
+<style>
+  /* 设计 token：黑曜石底 + 祖母绿微光 + 液态玻璃 */
+  :root {
+    --bg: #0a0b0d;
+    --text: #e8ecea;
+    --muted: rgba(232, 236, 234, .55);
+    --faint: rgba(232, 236, 234, .32);
+    --hair: rgba(255, 255, 255, .09);
+    --emerald: #34d399;
+    --l0: #f5b942;   /* L0 琥珀 */
+    --l1: #7cc4f8;   /* L1 冰蓝 */
+    --l2: #b58cf5;   /* L2 紫 */
+    --l3: #9aa3ad;   /* L3 灰 */
+    --fresh: #34d399;
+    --aging: #f5b942;
+    --stale: #f87171;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    padding: 32px 20px 72px;
+    color: var(--text);
+    font-family: var(--sans);
+    font-weight: 300;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    background:
+      radial-gradient(900px 620px at 8% -12%, rgba(52, 211, 153, .10), transparent 62%),
+      radial-gradient(820px 540px at 92% 4%, rgba(124, 196, 248, .085), transparent 62%),
+      radial-gradient(760px 520px at 50% 112%, rgba(245, 185, 66, .07), transparent 62%),
+      var(--bg);
+    background-attachment: fixed;
+  }
+  .shell {
+    max-width: 1120px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  /* 玻璃面板四层光学：磨砂底、指针跟随高光、1px 渐变描边、内容锐利 */
+  .glass {
+    position: relative;
+    border-radius: 20px;
+    background: linear-gradient(150deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .022) 55%, rgba(255, 255, 255, .045));
+    backdrop-filter: blur(24px) saturate(165%);
+    -webkit-backdrop-filter: blur(24px) saturate(165%);
+    isolation: isolate;
+  }
+  .glass::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(140deg, rgba(255, 255, 255, .32), rgba(255, 255, 255, .05) 42%, rgba(255, 255, 255, .13));
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .glass::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: 1;
+    background: radial-gradient(340px circle at var(--mx, 50%) var(--my, 0px), rgba(255, 255, 255, .11), transparent 62%);
+    opacity: 0;
+    transition: opacity .35s ease;
+  }
+  .glass:hover::after { opacity: 1; }
+  .glass > * { position: relative; z-index: 3; }
+
+  /* 顶部：品牌 + 沙盒状态行 */
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 4px 4px 0;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-mark {
+    width: 26px; height: 26px; border-radius: 8px;
+    background: radial-gradient(circle at 30% 30%, rgba(52, 211, 153, .9), rgba(52, 211, 153, .15) 70%);
+    box-shadow: 0 0 18px rgba(52, 211, 153, .45);
+  }
+  .brand-name { font-size: 17px; font-weight: 500; letter-spacing: .02em; }
+  .brand-sub { font-size: 11px; color: var(--faint); letter-spacing: .14em; text-transform: uppercase; }
+  .status {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--muted);
+    padding: 7px 12px; border-radius: 99px;
+    border: 1px solid var(--hair);
+    background: rgba(255, 255, 255, .025);
+  }
+  .status.error { color: var(--stale); border-color: rgba(248, 113, 113, .35); }
+  .status-dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 8px rgba(52, 211, 153, .9);
+    flex: none;
+  }
+
+  /* hero 玻璃面板 */
+  .hero { padding: 26px 30px 24px; }
+  .eyebrow {
+    font-size: 12px; letter-spacing: .18em; text-transform: uppercase;
+    color: var(--muted);
+  }
+  .hero-row {
+    display: flex; gap: 52px; flex-wrap: wrap; align-items: baseline;
+    margin-top: 4px;
+  }
+  .hero-number {
+    font-size: clamp(44px, 7vw, 68px);
+    font-weight: 200;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -.02em;
+    line-height: 1.06;
+    color: #fff;
+  }
+  .hero-unit { font-size: 14px; color: var(--muted); margin-left: 8px; }
+  .hero-note { margin: 14px 0 0; font-size: 12.5px; color: var(--faint); }
+
+  /* 四层玻璃板 */
+  .layers {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+  }
+  .layer-card {
+    padding: 18px 18px 20px;
+    box-shadow: 0 0 46px -22px var(--accent);
+  }
+  .layer-card::before {
+    background: linear-gradient(140deg, var(--accent-soft), rgba(255, 255, 255, .05) 46%, rgba(255, 255, 255, .14));
+  }
+  .layer-card[data-layer="L0"] { --accent: var(--l0); --accent-soft: rgba(245, 185, 66, .6); }
+  .layer-card[data-layer="L1"] { --accent: var(--l1); --accent-soft: rgba(124, 196, 248, .6); }
+  .layer-card[data-layer="L2"] { --accent: var(--l2); --accent-soft: rgba(181, 140, 245, .6); }
+  .layer-card[data-layer="L3"] { --accent: var(--l3); --accent-soft: rgba(154, 163, 173, .55); }
+  .layer-head { display: flex; align-items: center; gap: 8px; }
+  .layer-key {
+    font-size: 11px; font-weight: 500; letter-spacing: .08em;
+    color: var(--accent);
+    padding: 2px 7px; border-radius: 6px;
+    background: rgba(255, 255, 255, .05);
+    border: 1px solid var(--hair);
+  }
+  .layer-name { font-size: 14.5px; font-weight: 500; }
+  .layer-role { margin: 10px 0 0; font-size: 12.5px; color: var(--muted); min-height: 38px; }
+  .layer-stats {
+    margin-top: 12px; padding-top: 12px;
+    border-top: 1px solid var(--hair);
+    display: flex; align-items: baseline; gap: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-num { font-size: 26px; font-weight: 200; position: relative; top: 2px; }
+  .stat-unit { font-size: 12px; color: var(--muted); }
+  .stat-sep { color: var(--faint); margin: 0 2px; }
+
+  /* L0 双配额条 */
+  .quotas {
+    display: flex; flex-direction: column; gap: 10px;
+    margin-top: 14px; padding-top: 12px;
+    border-top: 1px solid var(--hair);
+  }
+  .quota-head {
+    display: flex; justify-content: space-between; gap: 8px;
+    font-size: 11.5px; color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .quota-name { color: var(--text); font-weight: 500; letter-spacing: .02em; }
+  .quota-bar {
+    height: 4px; border-radius: 99px; margin-top: 5px;
+    background: rgba(255, 255, 255, .08);
+    overflow: hidden;
+  }
+  .quota-fill {
+    height: 100%; border-radius: 99px;
+    background: linear-gradient(90deg, rgba(245, 185, 66, .55), var(--l0));
+    box-shadow: 0 0 10px rgba(245, 185, 66, .5);
+  }
+  .quota-fill.warn {
+    background: linear-gradient(90deg, rgba(248, 113, 113, .6), var(--stale));
+    box-shadow: 0 0 10px rgba(248, 113, 113, .5);
+  }
+
+  /* 条目表 */
+  .table-panel { padding: 22px 24px 14px; }
+  .panel-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 16px; flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .panel-head h2 { margin: 0; font-size: 15px; font-weight: 500; letter-spacing: .02em; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    font-size: 11px; font-weight: 400; letter-spacing: .12em; text-transform: uppercase;
+    color: var(--faint); text-align: left;
+    padding: 0 10px 10px;
+    border-bottom: 1px solid var(--hair);
+    white-space: nowrap;
+  }
+  td { padding: 12px 10px; border-bottom: 1px solid rgba(255, 255, 255, .05); vertical-align: middle; }
+  .mem-row { cursor: pointer; transition: background .18s ease; }
+  .mem-row:hover { background: rgba(255, 255, 255, .035); }
+  .mem-row:focus-visible { outline: 1px solid rgba(52, 211, 153, .5); outline-offset: -1px; }
+  .mem-row.active { background: rgba(52, 211, 153, .06); }
+  .col-dot { width: 28px; }
+  .col-verified { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12.5px; }
+  .col-fresh { white-space: nowrap; font-size: 12.5px; color: var(--muted); }
+  .mem-title { font-size: 14.5px; color: #f2f5f3; }
+  .mem-path { font-size: 12px; color: var(--faint); font-family: var(--mono); margin-top: 2px; word-break: break-all; }
+  .col-tags { display: flex; gap: 5px; flex-wrap: wrap; }
+  .tag {
+    font-size: 11px; color: var(--muted);
+    padding: 2px 7px; border-radius: 6px;
+    background: rgba(255, 255, 255, .05);
+    border: 1px solid var(--hair);
+    white-space: nowrap;
+  }
+  .empty { padding: 20px 0 12px; text-align: center; font-size: 13px; color: var(--faint); }
+
+  /* 保鲜发光点：新鲜绿 / 临期琥珀 / 过期红 / 缺 verified 空心虚线 */
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .dot.fresh { background: var(--fresh); box-shadow: 0 0 10px rgba(52, 211, 153, .9); }
+  .dot.aging { background: var(--aging); box-shadow: 0 0 10px rgba(245, 185, 66, .9); }
+  .dot.stale { background: var(--stale); box-shadow: 0 0 10px rgba(248, 113, 113, .9); }
+  .dot.missing {
+    width: 7px; height: 7px; background: transparent;
+    border: 1px dashed rgba(232, 236, 234, .55);
+  }
+
+  /* 详情面板 */
+  .detail-panel { padding: 22px 24px 24px; }
+  .detail-panel[hidden] { display: none; }
+  .detail-head {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    gap: 16px; flex-wrap: wrap;
+  }
+  .detail-head h3 { margin: 0; font-size: 18px; font-weight: 500; }
+  .detail-meta { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11.5px; color: var(--muted);
+    padding: 4px 10px; border-radius: 99px;
+    border: 1px solid var(--hair);
+    background: rgba(255, 255, 255, .03);
+    white-space: nowrap;
+  }
+  .detail-tags { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 10px; }
+  .detail-content {
+    margin: 14px 0 0;
+    padding: 16px 18px;
+    border-radius: 12px;
+    border: 1px solid var(--hair);
+    background: rgba(0, 0, 0, .28);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.7;
+    color: #dfe6e2;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 420px;
+    overflow: auto;
+  }
+  .warnings {
+    margin-top: 14px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    border: 1px solid rgba(245, 185, 66, .3);
+    background: rgba(245, 185, 66, .06);
+    font-size: 12.5px;
+    color: #f3d9a4;
+  }
+  .warnings.ok {
+    border-color: var(--hair);
+    background: rgba(255, 255, 255, .02);
+    color: var(--faint);
+  }
+  .warnings-title { font-weight: 500; letter-spacing: .04em; margin-bottom: 4px; }
+  .warnings ul { margin: 0; padding-left: 18px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .error { color: var(--stale); font-size: 13px; }
+
+  @media (max-width: 960px) {
+    .layers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 720px) {
+    body { padding: 22px 14px 56px; }
+    .col-verified, .col-tags { display: none; }
+    .hero { padding: 22px 22px 20px; }
+    .hero-row { gap: 28px; }
+  }
+  @media (max-width: 520px) {
+    .layers { grid-template-columns: 1fr; }
+    .table-panel, .detail-panel { padding: 18px 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand" data-anchor="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <div class="brand-name">MemLayers</div>
+        <div class="brand-sub">分层记忆治理 · 可视化</div>
+      </div>
+    </div>
+    <div class="status" id="sandbox-status" data-anchor="sandbox-status">
+      <span class="status-dot"></span>
+      <span id="status-text">沙盒模式 · 只读沙盒副本，写入只落 .sandbox/vault</span>
+    </div>
+  </header>
+
+  <section class="glass hero" id="hero" data-anchor="hero">
+    <div class="eyebrow">记忆总量</div>
+    <div class="hero-row">
+      <div><span class="hero-number" id="total-entries">—</span><span class="hero-unit">条记忆</span></div>
+      <div><span class="hero-number" id="total-chars">—</span><span class="hero-unit">字符</span></div>
+    </div>
+    <p class="hero-note">四层记忆 · L0 内核 / L1 知识库 / L2 索引 / L3 归档</p>
+  </section>
+
+  <section class="layers" id="layers" data-anchor="layers">
+    <article class="glass layer-card" data-layer="L0">
+      <div class="layer-head"><span class="layer-key">L0</span><span class="layer-name">KERNEL 内核</span></div>
+      <p class="layer-role">每次启动必读的核心事实，字符硬上限逼着取舍。</p>
+      <div class="layer-stats">
+        <span class="stat-num" data-stat="count">—</span><span class="stat-unit">条</span>
+        <span class="stat-sep">·</span>
+        <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
+      </div>
+      <div class="quotas" data-quotas="L0"></div>
+    </article>
+    <article class="glass layer-card" data-layer="L1">
+      <div class="layer-head"><span class="layer-key">L1</span><span class="layer-name">VAULT 知识库</span></div>
+      <p class="layer-role">结构化长期记忆，按主题分目录，带 frontmatter。</p>
+      <div class="layer-stats">
+        <span class="stat-num" data-stat="count">—</span><span class="stat-unit">条</span>
+        <span class="stat-sep">·</span>
+        <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
+      </div>
+    </article>
+    <article class="glass layer-card" data-layer="L2">
+      <div class="layer-head"><span class="layer-key">L2</span><span class="layer-name">INDEX 索引</span></div>
+      <p class="layer-role">索引与摘要，快速定位，不存全文。</p>
+      <div class="layer-stats">
+        <span class="stat-num" data-stat="count">—</span><span class="stat-unit">条</span>
+        <span class="stat-sep">·</span>
+        <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
+      </div>
+    </article>
+    <article class="glass layer-card" data-layer="L3">
+      <div class="layer-head"><span class="layer-key">L3</span><span class="layer-name">ARCHIVE 归档</span></div>
+      <p class="layer-role">过期/被替代的条目沉底，不删除。</p>
+      <div class="layer-stats">
+        <span class="stat-num" data-stat="count">—</span><span class="stat-unit">条</span>
+        <span class="stat-sep">·</span>
+        <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
+      </div>
+    </article>
+  </section>
+
+  <section class="glass table-panel" id="memories" data-anchor="memories">
+    <div class="panel-head">
+      <h2>记忆条目</h2>
+      <div class="legend">
+        <span><i class="dot fresh"></i>新鲜</span>
+        <span><i class="dot aging"></i>临期</span>
+        <span><i class="dot stale"></i>过期</span>
+        <span><i class="dot missing"></i>缺 verified</span>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="mem-table">
+        <thead>
+          <tr>
+            <th class="col-dot"></th>
+            <th>标题 / 路径</th>
+            <th>标签</th>
+            <th>verified</th>
+            <th>保鲜</th>
+          </tr>
+        </thead>
+        <tbody id="mem-body"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="mem-empty" hidden>暂无条目</div>
+  </section>
+
+  <section class="glass detail-panel" id="detail" data-anchor="detail" hidden>
+    <div id="detail-body"></div>
+  </section>
+</div>
+
+<script>
+  (function () {
+    'use strict';
+
+    var $ = function (sel) { return document.querySelector(sel); };
+    var fmt = function (n) { return Number(n).toLocaleString('zh-CN'); };
+    var esc = function (s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    };
+    var FRESH_LABEL = { fresh: '新鲜', aging: '临期', stale: '过期', missing: '缺 verified' };
+    var LAYER_KEYS = ['L0', 'L1', 'L2', 'L3'];
+    var QUOTA_NAMES = { 'kernel/KERNEL.md': 'KERNEL', 'kernel/user.md': 'user' };
+
+    function getJSON(url) {
+      return fetch(url).then(function (res) {
+        if (!res.ok) throw new Error(res.status + ' ' + url);
+        return res.json();
+      });
+    }
+
+    function setStatus(text, isError) {
+      $('#status-text').textContent = text;
+      $('#sandbox-status').classList.toggle('error', !!isError);
+    }
+
+    /* 四层玻璃板 + hero 总量：全部由 /layers 现算 */
+    function loadLayers() {
+      return getJSON('/layers').then(function (data) {
+        var byKey = {};
+        data.layers.forEach(function (row) { byKey[row.layer] = row; });
+        $('#total-entries').textContent = fmt(data.total_entries);
+        var totalChars = data.layers.reduce(function (acc, row) { return acc + row.chars; }, 0);
+        $('#total-chars').textContent = fmt(totalChars);
+
+        LAYER_KEYS.forEach(function (key) {
+          var card = document.querySelector('.layer-card[data-layer="' + key + '"]');
+          var row = byKey[key];
+          if (!card || !row) return;
+          card.querySelector('[data-stat="count"]').textContent = fmt(row.count);
+          card.querySelector('[data-stat="chars"]').textContent = fmt(row.chars);
+          if (key === 'L0') renderQuotas(card, row);
+        });
+      });
+    }
+
+    function renderQuotas(card, row) {
+      var box = card.querySelector('[data-quotas]');
+      var subs = row.subitems || [];
+      box.innerHTML = subs.map(function (s) {
+        var pct = Math.max(0, Math.min(100, Math.round((s.usage_rate || 0) * 100)));
+        var name = QUOTA_NAMES[s.id] || s.id;
+        return '<div class="quota">' +
+          '<div class="quota-head">' +
+            '<span><span class="quota-name">' + esc(name) + '</span> ' + fmt(s.limit) + ' 配额</span>' +
+            '<span>' + fmt(s.chars) + ' / ' + fmt(s.limit) + '</span>' +
+          '</div>' +
+          '<div class="quota-bar"><div class="quota-fill' + (pct > 90 ? ' warn' : '') + '" style="width:' + pct + '%"></div></div>' +
+        '</div>';
+      }).join('');
+    }
+
+    /* 条目表：/memories，含保鲜发光点 */
+    function loadMemories() {
+      return getJSON('/memories').then(function (data) {
+        var body = $('#mem-body');
+        body.innerHTML = data.items.map(function (it) {
+          var label = FRESH_LABEL[it.freshness] || it.freshness;
+          var tags = (it.tags || []).map(function (t) {
+            return '<span class="tag">' + esc(t) + '</span>';
+          }).join('');
+          return '<tr class="mem-row" data-id="' + esc(it.id) + '" tabindex="0">' +
+            '<td class="col-dot"><i class="dot ' + esc(it.freshness) + '" title="' + esc(label) + '"></i></td>' +
+            '<td><div class="mem-title">' + esc(it.title) + '</div><div class="mem-path">' + esc(it.id) + '</div></td>' +
+            '<td><div class="col-tags">' + tags + '</div></td>' +
+            '<td class="col-verified">' + esc(it.verified || '—') + '</td>' +
+            '<td class="col-fresh">' + esc(label) + '</td>' +
+          '</tr>';
+        }).join('');
+        $('#mem-empty').hidden = data.items.length > 0;
+
+        body.querySelectorAll('.mem-row').forEach(function (tr) {
+          tr.addEventListener('click', function () { openDetail(tr.dataset.id, tr); });
+          tr.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openDetail(tr.dataset.id, tr);
+            }
+          });
+        });
+      });
+    }
+
+    /* 详情：/memories/{id}，展示 content 与 warnings */
+    function openDetail(id, row) {
+      document.querySelectorAll('.mem-row.active').forEach(function (r) { r.classList.remove('active'); });
+      if (row) row.classList.add('active');
+      var panel = $('#detail');
+      panel.hidden = false;
+      panel.dataset.state = 'loading';
+      $('#detail-body').innerHTML = '<p class="muted">加载中…</p>';
+      var url = '/memories/' + id.split('/').map(encodeURIComponent).join('/');
+      getJSON(url).then(function (d) {
+        var warns = d.warnings || [];
+        var label = FRESH_LABEL[d.freshness] || d.freshness;
+        var tags = (d.tags || []).map(function (t) {
+          return '<span class="tag">' + esc(t) + '</span>';
+        }).join('');
+        var warnHtml = warns.length
+          ? '<div class="warnings"><div class="warnings-title">warnings（' + warns.length + '）</div><ul>' +
+            warns.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul></div>'
+          : '<div class="warnings ok">无 warnings</div>';
+        $('#detail-body').innerHTML =
+          '<div class="detail-head">' +
+            '<div><h3>' + esc(d.title) + '</h3><div class="mem-path">' + esc(d.path) + '</div></div>' +
+            '<div class="detail-meta">' +
+              '<span class="chip"><i class="dot ' + esc(d.freshness) + '"></i>' + esc(label) + '</span>' +
+              '<span class="chip">verified ' + esc(d.verified || '—') + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="detail-tags">' + tags + '</div>' +
+          '<pre class="detail-content">' + esc(d.content) + '</pre>' +
+          warnHtml;
+        panel.dataset.state = 'ready';
+        panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }).catch(function (err) {
+        $('#detail-body').innerHTML = '<p class="error">加载失败：' + esc(err.message) + '</p>';
+        panel.dataset.state = 'error';
+      });
+    }
+
+    /* 指针跟随高光：更新 --mx / --my */
+    document.addEventListener('pointermove', function (e) {
+      var el = e.target && e.target.closest ? e.target.closest('.glass') : null;
+      if (!el) return;
+      var r = el.getBoundingClientRect();
+      el.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+      el.style.setProperty('--my', (e.clientY - r.top) + 'px');
+    }, { passive: true });
+
+    function init() {
+      Promise.all([loadLayers(), loadMemories()]).catch(function (err) {
+        setStatus('数据加载失败：' + err.message, true);
+      });
+    }
+
+    init();
+  })();
+</script>
+</body>
+</html>
