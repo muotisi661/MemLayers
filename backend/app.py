@@ -1,4 +1,4 @@
-"""M3 后端 API：FastAPI（段1+段2+段3）。
+"""M3 后端 API：FastAPI（段1+段2+段3+段4 dream 归并）。
 
 读写口径（段3 起）：所有接口统一读**沙盒副本**（启动时从源 vault 复制，默认源为仓库内
 sample-vault）；写接口只写沙盒，样本原件永不被改写。`POST /sandbox/reset` 一键从源恢复。
@@ -18,8 +18,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from .dream import build_plan, plan_to_dict, snippet_after
 from .parser import Layer, MemoryEntry, parse_vault
 from .rules import KERNEL_PATH, Decision, classify
 from .sandbox import SandboxError, ensure_sandbox, reset_sandbox, source_dir
@@ -46,10 +47,10 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="MemLayers API",
-    version="0.3.0",
+    version="0.4.0",
     description=(
-        "分层记忆治理后端：四层概览、条目列表/详情、时间轴保鲜、投喂判定与沙盒副本"
-        "（只读接口统一读沙盒，写接口只写沙盒，reset 后即样本原件）"
+        "分层记忆治理后端：四层概览、条目列表/详情、时间轴保鲜、投喂判定、"
+        "dream 归并预览/应用与沙盒副本（只读接口统一读沙盒，写接口只写沙盒，reset 后即样本原件）"
     ),
     lifespan=lifespan,
 )
@@ -370,6 +371,86 @@ def post_feed(req: FeedRequest) -> dict:
         result["applied"] = True
 
     return result
+
+
+# ---------- 段4：dream 归并（预览不落盘；应用只写沙盒） ----------
+
+
+class DreamRequest(BaseModel):
+    """POST /dream/preview 与 /dream/apply 请求体：ids 省略则自动检测冲突对。"""
+
+    ids: list[str] | None = Field(
+        default=None,
+        description="两条冲突条目 id（相对 vault，按旧→新或任意顺序；verified 较新者为准）；省略自动检测",
+    )
+
+    @field_validator("ids")
+    @classmethod
+    def _check_ids(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        if len(v) != 2:
+            raise ValueError("ids 必须正好两条（冲突的两个条目 id）")
+        cleaned = [s.strip() for s in v]
+        if not all(cleaned):
+            raise ValueError("ids 不能包含空字符串")
+        if cleaned[0] == cleaned[1]:
+            raise ValueError("ids 不能是同一个条目")
+        return cleaned
+
+
+def _plan_or_404(ids: list[str] | None):
+    """读沙盒生成归并方案；显式 id 不存在返回 404。"""
+    sandbox = get_vault_dir()
+    try:
+        return sandbox, build_plan(sandbox, ids=ids)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"记忆不存在：{exc.args[0]}") from exc
+
+
+@app.post("/dream/preview")
+def post_dream_preview(req: DreamRequest | None = None) -> dict:
+    """归并预览：返回改写 diff（旧句→新句）与受影响文件，不落盘。"""
+    ids = req.ids if req else None
+    _, plan = _plan_or_404(ids)
+    return plan_to_dict(plan)
+
+
+@app.post("/dream/apply")
+def post_dream_apply(req: DreamRequest | None = None) -> dict:
+    """应用归并到沙盒副本：改写原句 + 更新 verified，返回回执（改了哪些文件、改后片段）。"""
+    ids = req.ids if req else None
+    sandbox, plan = _plan_or_404(ids)
+    changed_files = []
+    for f in plan.files:
+        target = _rel_target(sandbox, f.path)
+        # 保留原文件行尾（CRLF/LF），不经过通用换行转换
+        with target.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(f.after_text)
+        changed_files.append(
+            {
+                "path": f.path,
+                "old_sentence": f.old_sentence,
+                "new_sentence": f.new_sentence,
+                "after_snippet": snippet_after(f),
+                "diff": f.diff,
+            }
+        )
+    preview = plan_to_dict(plan)
+    preview["applied"] = bool(changed_files)
+    preview["changed_files"] = changed_files
+    preview["receipt"] = {
+        "changed_count": len(changed_files),
+        "changed_paths": [c["path"] for c in changed_files],
+        "sandbox": sandbox.name,
+        "restore": "POST /sandbox/reset",
+    }
+    preview["message"] = (
+        f"已改写 {len(changed_files)} 个文件（沙盒副本），POST /sandbox/reset 可恢复"
+        if changed_files
+        else "未发现可应用的冲突改写"
+    )
+    return preview
 
 
 @app.get("/health")

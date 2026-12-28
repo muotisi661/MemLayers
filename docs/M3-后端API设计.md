@@ -1,6 +1,6 @@
 # MemLayers M3 后端 API 设计
 
-状态：M1、M2 已验收（样本库 12 篇 + parser.py + 16 测试，CI 绿）。本方案定契约与规则，分段实现、逐段验收。
+状态：M1、M2 已验收（样本库 12 篇 + parser.py + 16 测试，CI 绿）；M3 段 1-4 已落地。本方案定契约与规则，分段实现、逐段验收。
 
 ## 接口契约（第一期只做这些）
 
@@ -34,7 +34,7 @@
 - **段 1**：FastAPI 骨架 + `GET /layers` + `GET /memories`，curl 实测贴输出。
 - **段 2**：`GET /memories/{id}` + `GET /freshness?at=`，含未来日期 warning 的补测（M2 遗留决议）。已落地：L0 /layers 按 amk 原口径拆两个子项配额（KERNEL 2200 / user 1375）+ 合计；verified 晚于解析日保留日期并记 warning。
 - **段 3**：沙盒副本机制 + `/sandbox/reset` + `POST /feed` 规则引擎与 fixture。已落地（见下「段3 实现口径」）。
-- **段 4**：`POST /dream/preview` + `/dream/apply`（端口冲突对样本做验收），README 补启动与接口说明，CI 绿收口。
+- **段 4**：`POST /dream/preview` + `/dream/apply`（端口冲突对样本做验收），README 补启动与接口说明，CI 绿收口。已落地（见下「段4 实现口径」）。
 
 每段验收口径：pytest 全过 + curl 输出 + commit hash；公开文档先扫真名/路径/账号再推。
 
@@ -81,3 +81,32 @@ L0 候选与挤掉建议：
 
 - `tests/test_feed.py`：6 条规则各一例（层级 + 理由关键词 + 默认不落盘）、长文按字数 >800、过短/空进 inbox、sample-vault 12 篇全部可判定不进 inbox、`apply` 落盘详情、重名不覆盖、inbox 落点、L0 未满追加、L0 满只给挤掉建议不写、并列按最久未验证排序、请求体校验 422。
 - `tests/test_sandbox.py`：启动复制与源逐字节一致、只读接口读沙盒（改沙盒即反映、源不变）、写只落沙盒且源 hash 未变、reset 恢复（新增/改写都还原）、沙盒目录环境变量与换源自动重拷、沙盒=源或嵌套 400、标题穿越不可能。
+
+## 段4 实现口径（已落地）
+
+### 冲突判定与改写（`backend/dream.py`）
+
+- 请求体：`{"ids": ["旧id", "新id"]}`，省略 `ids`（或空对象 `{}`）则自动检测。
+  - 显式：必须正好两条不同 id，缺失返回 404，数量/重复/空白返回 422。
+  - 自动：扫描 L0/L1 条目，取「单条只记一个端口值」的条目两两比对，端口不同且主题词（中文二字组 + 英文词）重合 ≥2 才判冲突，避免无关服务端口误报。样本库命中 `kernel/KERNEL.md`（11434）与 `memory/facts/local-model-port.md`（8080）。
+- 端口提取：`端口 8080`、`8080 端口`、`端口改为 8080`、`localhost:8080`、`:8080`；空隔不跨行（防止把下一行年份当端口）。首页取正文第一个端口值为准。
+- 新旧判定：`verified` 较新者为新；相等/缺失时显式传入按顺序、自动检测按遍历顺序。新值覆盖旧值。
+- 改写原句不留补丁：替换旧端口值所在整行，并删掉行内补丁性括号注释（含「旧记录/待…归并/待修正/已停用/补丁/TODO」）；样本行 `- 本地模型服务端口 11434（旧记录，待 dream 归并修正）。` → `- 本地模型服务端口 8080。`。
+- `verified` 同步：新条目更准时把目标 frontmatter 的 `verified` 更新为新日期。
+- 行尾保持：按原文件 CRLF/LF 逐行替换，diff 用 LF 展示，不会整文件换行符翻转。
+
+### POST /dream/preview 契约
+
+返回：`conflict`（bool）、`mode`（auto/explicit）、`conflicts`（old_id/new_id/kind/old_value/new_value）、`rewrites`（target_id/source_id/kind/old_value/new_value/line/old_sentence/new_sentence/verified_before/verified_after/reason）、`affected_files`（相对沙盒路径列表）、`files`（path/old_sentence/new_sentence/diff，unified diff）、`warnings`、`applied=false`。**只读沙盒、不落盘**。
+
+### POST /dream/apply 契约
+
+请求体同 preview。把 plan 的 after 文本写入沙盒（`_rel_target` 防穿越、`newline=""` 保行尾），返回 preview 全部字段 + `applied`（是否有改动）+ `changed_files`（path/old_sentence/new_sentence/after_snippet/diff）+ `receipt`（changed_count/changed_paths/sandbox/restore）+ `message`。无冲突时 `applied=false`、`changed_files=[]`。已改写后再 apply 为无操作；`POST /sandbox/reset` 恢复原件。
+
+### 段4 测试（`tests/test_dream.py`）
+
+端口提取不跨行；自动检测样本冲突对且预览不落盘（沙盒与源逐字节未变）；显式 ids 倒序也按 verified 定新旧；无冲突对返回空并给 warning；ids 校验 422/404（含路径穿越）；apply 回执 + `/memories/kernel/KERNEL.md` 不再含 11434 且 verified=2026-12-25 + 源不变 + 再次 apply 无操作 + reset 逐字节恢复；apply 保持 CRLF 行尾；无冲突 apply 不改文件。
+
+### CI
+
+`actions/checkout@v5` + `actions/setup-python@v6`（消除 Node20 deprecation warning）；workflows 由本机推送。
