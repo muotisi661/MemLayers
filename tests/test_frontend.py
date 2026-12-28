@@ -57,3 +57,31 @@ def test_api_routes_still_reachable_with_static_mount():
     assert client.get("/health").json() == {"status": "ok"}
     assert client.get("/layers").status_code == 200
     assert client.get("/memories").status_code == 200
+
+
+def test_index_has_timeline_slider_and_freshness_counts():
+    """段2：保鲜时间轴滑杆（-30~+180 天）、/freshness?at= 现算与四档计数锚点。"""
+    html = client.get("/").text
+    assert 'data-anchor="timeline"' in html
+    assert 'data-anchor="freshness-counts"' in html
+    assert 'id="day-slider"' in html
+    assert 'type="range"' in html
+    assert 'min="-30"' in html
+    assert 'max="180"' in html
+    # 时间轴调 /freshness?at=YYYY-MM-DD 现算
+    assert "/freshness?at=" in html
+    for key in ("fresh", "aging", "stale", "missing"):
+        assert f'id="count-{key}"' in html
+
+
+def test_index_has_layer_filter_controls():
+    """段2：按层筛选控件：四层玻璃板可点选（role/aria-pressed）+「全部」恢复按钮。"""
+    html = client.get("/").text
+    assert 'data-anchor="layer-filter"' in html
+    assert 'data-filter="all"' in html
+    assert 'id="filter-clear"' in html
+    for key in ("L0", "L1", "L2", "L3"):
+        assert f'data-layer="{key}" role="button"' in html
+    # 4 层玻璃板 + 全部按钮均带 aria-pressed，选中态用 selected 样式
+    assert html.count('aria-pressed=') >= 5
+    assert "layer-card.selected" in html

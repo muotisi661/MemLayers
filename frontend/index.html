@@ -147,7 +147,16 @@
   .layer-card {
     padding: 18px 18px 20px;
     box-shadow: 0 0 46px -22px var(--accent);
+    cursor: pointer;
+    transition: box-shadow .2s ease, transform .2s ease, opacity .2s ease;
   }
+  .layer-card:hover { transform: translateY(-1px); }
+  .layer-card:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+  .layer-card.selected {
+    box-shadow: 0 0 0 1px var(--accent), 0 0 56px -16px var(--accent);
+    transform: translateY(-1px);
+  }
+  .layer-card.dimmed { opacity: .5; }
   .layer-card::before {
     background: linear-gradient(140deg, var(--accent-soft), rgba(255, 255, 255, .05) 46%, rgba(255, 255, 255, .14));
   }
@@ -202,8 +211,62 @@
     box-shadow: 0 0 10px rgba(248, 113, 113, .5);
   }
 
+  /* 保鲜时间轴 + 四档计数 */
+  .timeline-panel { padding: 22px 24px 20px; }
+  .timeline-meta {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .timeline-date { color: var(--text); font-weight: 400; }
+  .timeline-reset {
+    font: inherit; font-size: 11.5px; color: var(--muted); cursor: pointer;
+    padding: 4px 10px; border-radius: 99px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .04);
+  }
+  .timeline-reset:hover { color: var(--text); border-color: rgba(255, 255, 255, .22); }
+  .slider-row { display: flex; align-items: center; gap: 14px; margin-top: 16px; }
+  .slider-bound { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #day-slider {
+    -webkit-appearance: none; appearance: none;
+    width: 100%; height: 4px; border-radius: 99px; outline: none;
+    background: linear-gradient(90deg, rgba(124, 196, 248, .35), rgba(52, 211, 153, .45) 55%, rgba(245, 185, 66, .45));
+    cursor: pointer;
+  }
+  #day-slider::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #eafff7; border: 1px solid rgba(52, 211, 153, .9);
+    box-shadow: 0 0 14px rgba(52, 211, 153, .8);
+  }
+  #day-slider::-moz-range-thumb {
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #eafff7; border: 1px solid rgba(52, 211, 153, .9);
+    box-shadow: 0 0 14px rgba(52, 211, 153, .8);
+  }
+  #day-slider:focus-visible { box-shadow: 0 0 0 2px rgba(52, 211, 153, .35); }
+  .fresh-counts { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+  .fresh-count {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 12px; border-radius: 99px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .03);
+    font-size: 12px; color: var(--muted);
+  }
+  .fresh-count .fresh-num {
+    font-size: 16px; font-weight: 200; color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
   /* 条目表 */
   .table-panel { padding: 22px 24px 14px; }
+  .filter-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .filter-btn {
+    font: inherit; font-size: 12px; color: var(--muted); cursor: pointer;
+    padding: 4px 12px; border-radius: 99px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .03);
+  }
+  .filter-btn:hover { color: var(--text); border-color: rgba(255, 255, 255, .22); }
+  .filter-btn.active { color: #0a0b0d; background: var(--emerald); border-color: transparent; font-weight: 500; }
+  .filter-note { font-size: 11.5px; color: var(--faint); }
   .panel-head {
     display: flex; justify-content: space-between; align-items: baseline;
     gap: 16px; flex-wrap: wrap;
@@ -344,7 +407,7 @@
   </section>
 
   <section class="layers" id="layers" data-anchor="layers">
-    <article class="glass layer-card" data-layer="L0">
+    <article class="glass layer-card" data-layer="L0" role="button" tabindex="0" aria-pressed="false">
       <div class="layer-head"><span class="layer-key">L0</span><span class="layer-name">KERNEL 内核</span></div>
       <p class="layer-role">每次启动必读的核心事实，字符硬上限逼着取舍。</p>
       <div class="layer-stats">
@@ -354,7 +417,7 @@
       </div>
       <div class="quotas" data-quotas="L0"></div>
     </article>
-    <article class="glass layer-card" data-layer="L1">
+    <article class="glass layer-card" data-layer="L1" role="button" tabindex="0" aria-pressed="false">
       <div class="layer-head"><span class="layer-key">L1</span><span class="layer-name">VAULT 知识库</span></div>
       <p class="layer-role">结构化长期记忆，按主题分目录，带 frontmatter。</p>
       <div class="layer-stats">
@@ -363,7 +426,7 @@
         <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
       </div>
     </article>
-    <article class="glass layer-card" data-layer="L2">
+    <article class="glass layer-card" data-layer="L2" role="button" tabindex="0" aria-pressed="false">
       <div class="layer-head"><span class="layer-key">L2</span><span class="layer-name">INDEX 索引</span></div>
       <p class="layer-role">索引与摘要，快速定位，不存全文。</p>
       <div class="layer-stats">
@@ -372,7 +435,7 @@
         <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
       </div>
     </article>
-    <article class="glass layer-card" data-layer="L3">
+    <article class="glass layer-card" data-layer="L3" role="button" tabindex="0" aria-pressed="false">
       <div class="layer-head"><span class="layer-key">L3</span><span class="layer-name">ARCHIVE 归档</span></div>
       <p class="layer-role">过期/被替代的条目沉底，不删除。</p>
       <div class="layer-stats">
@@ -381,6 +444,28 @@
         <span class="stat-num" data-stat="chars">—</span><span class="stat-unit">字符</span>
       </div>
     </article>
+  </section>
+
+  <section class="glass timeline-panel" id="timeline" data-anchor="timeline">
+    <div class="panel-head">
+      <h2>保鲜时间轴</h2>
+      <div class="timeline-meta">
+        <span>基准日 <span class="timeline-date" id="timeline-date">—</span></span>
+        <span class="chip" id="timeline-offset">今天</span>
+        <button class="timeline-reset" id="timeline-reset" type="button">回到今天</button>
+      </div>
+    </div>
+    <div class="slider-row">
+      <span class="slider-bound">-30 天</span>
+      <input type="range" id="day-slider" data-anchor="day-slider" min="-30" max="180" step="1" value="0" aria-label="保鲜时间轴基准日偏移（天）">
+      <span class="slider-bound">+180 天</span>
+    </div>
+    <div class="fresh-counts" id="fresh-counts" data-anchor="freshness-counts">
+      <span class="fresh-count"><i class="dot fresh"></i>新鲜 <span class="fresh-num" id="count-fresh">—</span></span>
+      <span class="fresh-count"><i class="dot aging"></i>临期 <span class="fresh-num" id="count-aging">—</span></span>
+      <span class="fresh-count"><i class="dot stale"></i>过期 <span class="fresh-num" id="count-stale">—</span></span>
+      <span class="fresh-count"><i class="dot missing"></i>缺 verified <span class="fresh-num" id="count-missing">—</span></span>
+    </div>
   </section>
 
   <section class="glass table-panel" id="memories" data-anchor="memories">
@@ -392,6 +477,10 @@
         <span><i class="dot stale"></i>过期</span>
         <span><i class="dot missing"></i>缺 verified</span>
       </div>
+    </div>
+    <div class="filter-bar" data-anchor="layer-filter">
+      <button class="filter-btn active" id="filter-clear" type="button" data-filter="all" aria-pressed="true">全部</button>
+      <span class="filter-note" id="filter-note">点击上方玻璃板按层筛选（可再点一次取消）</span>
     </div>
     <div class="table-wrap">
       <table class="mem-table">
@@ -427,8 +516,41 @@
       });
     };
     var FRESH_LABEL = { fresh: '新鲜', aging: '临期', stale: '过期', missing: '缺 verified' };
+    var FRESH_KEYS = ['fresh', 'aging', 'stale', 'missing'];
     var LAYER_KEYS = ['L0', 'L1', 'L2', 'L3'];
     var QUOTA_NAMES = { 'kernel/KERNEL.md': 'KERNEL', 'kernel/user.md': 'user' };
+    var OFFSET_MIN = -30;
+    var OFFSET_MAX = 180;
+
+    /* 页面状态：时间轴与按层筛选可叠加，详情展开不被时间轴刷新打断 */
+    var state = {
+      items: [],      // /memories 基础元数据（标题/标签/verified）
+      fresh: {},      // id -> /freshness@at 现算结果（freshness/verified/age_days/layer）
+      level: null,    // 当前按层筛选；null = 全部
+      offset: 0,      // 滑杆偏移天数
+      at: null,       // 当前时间轴基准日 YYYY-MM-DD
+      detailId: null  // 当前展开详情的条目 id
+    };
+
+    function pad2(n) { return String(n).padStart(2, '0'); }
+    function isoOf(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+    function todayIso() { return isoOf(new Date()); }
+    function shiftIso(iso, days) {
+      var p = iso.split('-').map(Number);
+      var d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + days));
+      return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate());
+    }
+    function offsetText(off) {
+      if (off === 0) return '今天';
+      return (off > 0 ? '+' : '') + off + ' 天';
+    }
+    /* 与后端 layer_of 口径一致：按路径前缀推导层，兜底用 */
+    function layerOfId(id) {
+      if (id.indexOf('kernel/') === 0) return 'L0';
+      if (id.indexOf('memory/') === 0) return 'L1';
+      if (id.indexOf('archive/') === 0) return 'L3';
+      return 'L2';
+    }
 
     function getJSON(url) {
       return fetch(url).then(function (res) {
@@ -478,49 +600,163 @@
       }).join('');
     }
 
-    /* 条目表：/memories，含保鲜发光点 */
+    /* 条目表：/memories 提供元数据，/freshness?at= 提供当前基准日的保鲜档位 */
     function loadMemories() {
       return getJSON('/memories').then(function (data) {
-        var body = $('#mem-body');
-        body.innerHTML = data.items.map(function (it) {
-          var label = FRESH_LABEL[it.freshness] || it.freshness;
-          var tags = (it.tags || []).map(function (t) {
-            return '<span class="tag">' + esc(t) + '</span>';
-          }).join('');
-          return '<tr class="mem-row" data-id="' + esc(it.id) + '" tabindex="0">' +
-            '<td class="col-dot"><i class="dot ' + esc(it.freshness) + '" title="' + esc(label) + '"></i></td>' +
-            '<td><div class="mem-title">' + esc(it.title) + '</div><div class="mem-path">' + esc(it.id) + '</div></td>' +
-            '<td><div class="col-tags">' + tags + '</div></td>' +
-            '<td class="col-verified">' + esc(it.verified || '—') + '</td>' +
-            '<td class="col-fresh">' + esc(label) + '</td>' +
-          '</tr>';
-        }).join('');
-        $('#mem-empty').hidden = data.items.length > 0;
+        state.items = data.items || [];
+        renderTable();
+      });
+    }
 
-        body.querySelectorAll('.mem-row').forEach(function (tr) {
-          tr.addEventListener('click', function () { openDetail(tr.dataset.id, tr); });
-          tr.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              openDetail(tr.dataset.id, tr);
-            }
-          });
+    /* 时间轴现算：GET /freshness?at=YYYY-MM-DD，刷新条目标记与四档计数 */
+    function loadFreshness(at) {
+      return getJSON('/freshness?at=' + encodeURIComponent(at)).then(function (data) {
+        state.at = data.at;
+        state.fresh = {};
+        (data.items || []).forEach(function (it) { state.fresh[it.id] = it; });
+        renderTable();
+        renderDetailFreshness();
+      });
+    }
+
+    function freshOf(item) {
+      return state.fresh[item.id] || {
+        freshness: item.freshness,
+        verified: item.verified,
+        age_days: null
+      };
+    }
+
+    function layerOf(item) {
+      var f = state.fresh[item.id];
+      return (f && f.layer) || layerOfId(item.id);
+    }
+
+    function renderTable() {
+      var body = $('#mem-body');
+      var rows = state.items.filter(function (it) {
+        return !state.level || layerOf(it) === state.level;
+      });
+      body.innerHTML = rows.map(function (it) {
+        var f = freshOf(it);
+        var label = FRESH_LABEL[f.freshness] || f.freshness;
+        var tags = (it.tags || []).map(function (t) {
+          return '<span class="tag">' + esc(t) + '</span>';
+        }).join('');
+        var active = state.detailId === it.id ? ' active' : '';
+        return '<tr class="mem-row' + active + '" data-id="' + esc(it.id) + '" tabindex="0">' +
+          '<td class="col-dot"><i class="dot ' + esc(f.freshness) + '" title="' + esc(label) + '"></i></td>' +
+          '<td><div class="mem-title">' + esc(it.title) + '</div><div class="mem-path">' + esc(it.id) + '</div></td>' +
+          '<td><div class="col-tags">' + tags + '</div></td>' +
+          '<td class="col-verified">' + esc(f.verified || it.verified || '—') + '</td>' +
+          '<td class="col-fresh">' + esc(label) + '</td>' +
+        '</tr>';
+      }).join('');
+      $('#mem-empty').hidden = rows.length > 0;
+      updateCounts(rows);
+      updateFilterUi();
+
+      body.querySelectorAll('.mem-row').forEach(function (tr) {
+        tr.addEventListener('click', function () { openDetail(tr.dataset.id, tr); });
+        tr.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openDetail(tr.dataset.id, tr);
+          }
         });
       });
+    }
+
+    /* 四档计数：按当前可见条目（已叠加按层筛选）统计 */
+    function updateCounts(rows) {
+      var counts = { fresh: 0, aging: 0, stale: 0, missing: 0 };
+      rows.forEach(function (it) {
+        var k = freshOf(it).freshness;
+        if (counts[k] != null) counts[k] += 1;
+      });
+      FRESH_KEYS.forEach(function (k) {
+        var el = document.getElementById('count-' + k);
+        if (el) el.textContent = String(counts[k]);
+      });
+    }
+
+    /* 组筛选采用前端过滤：/freshness 无 layer 参数且按全量返回，
+       前端按 id 合并后才能让时间轴与按层筛选任意叠加、互不覆盖；
+       筛选态用卡片 selected/dimmed 与「全部」按钮高亮同步。 */
+    function updateFilterUi() {
+      LAYER_KEYS.forEach(function (key) {
+        var card = document.querySelector('.layer-card[data-layer="' + key + '"]');
+        if (!card) return;
+        card.classList.toggle('selected', state.level === key);
+        card.classList.toggle('dimmed', !!state.level && state.level !== key);
+        card.setAttribute('aria-pressed', state.level === key ? 'true' : 'false');
+      });
+      var allBtn = $('#filter-clear');
+      if (allBtn) {
+        allBtn.classList.toggle('active', !state.level);
+        allBtn.setAttribute('aria-pressed', state.level ? 'false' : 'true');
+      }
+      var note = $('#filter-note');
+      if (note) {
+        note.textContent = state.level
+          ? '当前只看 ' + state.level + '（再点该层玻璃板或「全部」恢复）'
+          : '点击上方玻璃板按层筛选（可再点一次取消）';
+      }
+    }
+
+    function setLayer(layer) {
+      state.level = state.level === layer ? null : layer;
+      renderTable();
+    }
+
+    function updateTimelineLabel() {
+      var at = shiftIso(todayIso(), state.offset);
+      $('#timeline-date').textContent = at;
+      $('#timeline-offset').textContent = offsetText(state.offset);
+    }
+
+    var sliderTimer = null;
+    function onSliderInput() {
+      var slider = $('#day-slider');
+      state.offset = Number(slider.value) || 0;
+      updateTimelineLabel();
+      if (sliderTimer) clearTimeout(sliderTimer);
+      sliderTimer = setTimeout(function () {
+        var at = shiftIso(todayIso(), state.offset);
+        loadFreshness(at).catch(function (err) {
+          setStatus('保鲜时间轴失败：' + err.message, true);
+        });
+      }, 120);
+    }
+
+    /* 时间轴刷新时同步已展开详情的保鲜 chip，不打断详情内容 */
+    function renderDetailFreshness() {
+      if (!state.detailId) return;
+      var chip = document.getElementById('detail-fresh');
+      if (!chip) return;
+      var f = state.fresh[state.detailId];
+      if (!f) return;
+      var label = FRESH_LABEL[f.freshness] || f.freshness;
+      chip.innerHTML = '<i class="dot ' + esc(f.freshness) + '"></i>' + esc(label);
     }
 
     /* 详情：/memories/{id}，展示 content 与 warnings */
     function openDetail(id, row) {
       document.querySelectorAll('.mem-row.active').forEach(function (r) { r.classList.remove('active'); });
       if (row) row.classList.add('active');
+      state.detailId = id;
       var panel = $('#detail');
       panel.hidden = false;
       panel.dataset.state = 'loading';
       $('#detail-body').innerHTML = '<p class="muted">加载中…</p>';
       var url = '/memories/' + id.split('/').map(encodeURIComponent).join('/');
       getJSON(url).then(function (d) {
+        if (state.detailId !== id) return;  // 期间已切换到别的条目
         var warns = d.warnings || [];
-        var label = FRESH_LABEL[d.freshness] || d.freshness;
+        var f = state.fresh[id];
+        var freshKey = f ? f.freshness : d.freshness;
+        var label = FRESH_LABEL[freshKey] || freshKey;
+        var verified = (f && f.verified) || d.verified;
         var tags = (d.tags || []).map(function (t) {
           return '<span class="tag">' + esc(t) + '</span>';
         }).join('');
@@ -532,8 +768,8 @@
           '<div class="detail-head">' +
             '<div><h3>' + esc(d.title) + '</h3><div class="mem-path">' + esc(d.path) + '</div></div>' +
             '<div class="detail-meta">' +
-              '<span class="chip"><i class="dot ' + esc(d.freshness) + '"></i>' + esc(label) + '</span>' +
-              '<span class="chip">verified ' + esc(d.verified || '—') + '</span>' +
+              '<span class="chip" id="detail-fresh"><i class="dot ' + esc(freshKey) + '"></i>' + esc(label) + '</span>' +
+              '<span class="chip">verified ' + esc(verified || '—') + '</span>' +
             '</div>' +
           '</div>' +
           '<div class="detail-tags">' + tags + '</div>' +
@@ -556,8 +792,50 @@
       el.style.setProperty('--my', (e.clientY - r.top) + 'px');
     }, { passive: true });
 
+    function bindEvents() {
+      LAYER_KEYS.forEach(function (key) {
+        var card = document.querySelector('.layer-card[data-layer="' + key + '"]');
+        if (!card) return;
+        card.addEventListener('click', function () { setLayer(key); });
+        card.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setLayer(key);
+          }
+        });
+      });
+      var allBtn = $('#filter-clear');
+      if (allBtn) {
+        allBtn.addEventListener('click', function () {
+          state.level = null;
+          renderTable();
+        });
+      }
+      var slider = $('#day-slider');
+      if (slider) {
+        slider.min = String(OFFSET_MIN);
+        slider.max = String(OFFSET_MAX);
+        slider.addEventListener('input', onSliderInput);
+        slider.addEventListener('change', onSliderInput);
+      }
+      var reset = $('#timeline-reset');
+      if (reset) {
+        reset.addEventListener('click', function () {
+          state.offset = 0;
+          if (slider) slider.value = '0';
+          updateTimelineLabel();
+          if (sliderTimer) clearTimeout(sliderTimer);
+          loadFreshness(todayIso()).catch(function (err) {
+            setStatus('保鲜时间轴失败：' + err.message, true);
+          });
+        });
+      }
+    }
+
     function init() {
-      Promise.all([loadLayers(), loadMemories()]).catch(function (err) {
+      updateTimelineLabel();
+      bindEvents();
+      Promise.all([loadLayers(), loadMemories(), loadFreshness(todayIso())]).catch(function (err) {
         setStatus('数据加载失败：' + err.message, true);
       });
     }
