@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### M8 段2：前端问答区 + 第二期使用说明（收官段）
+
+- **前端问答区**（`frontend/index.html`，沿用 M4 液态玻璃样式与现有 CSS token，无构建、无外链 CDN）：输入问题或三题示例（冲突 / 流程 / 无依据）→ 回车或「提问」调 `POST /ask`（`{"q", "k": 5}`）；结果区展示回答正文、`mode` 徽标（`llm 生成` / `extractive 摘录式`）与降级原因、冲突提示块（冲突组 + preferred + 被取代）、引用出处列表（编号 `[n]`、标题链、可点路径展开条目详情、`layer` 徽标、保鲜档位点、`verified`、`stale` 的「可能过期」标记、冲突 preferred/被取代标记）、`low_confidence` 的红色「不知道」态（含 `low_confidence_reason`）；「重建索引」按钮调 `POST /index/rebuild` 回报 chunk 与模型信息；鉴权沿用既有 `authFetch` 401 弹窗逻辑。
+- **文档**：README 补充第二期使用说明（`/index/rebuild`、`/search`、`/ask`、`MEMLAYERS_LLM_*` 占位符示例、前端问答区、评估结果表 hybrid Recall@5 0.94 / 冲突 1.0 / 拒答 1.0）；修正检索口径段的过期参数（RRF k=30、stale 0.85、阈值 0.054/0.027/0.558 与 M7/M8 前置一致）；新增问答区桌面与 390px 截图（`docs/assets/ask.png`、`docs/assets/ask-mobile.png`）。
+- **测试**：`tests/test_frontend.py` 新增问答区锚点与接线断言（含引用字段、冲突 preferred、不知道态、mode 徽标、重建索引按钮、路径点击展开详情），pytest 全过、ruff 干净。
+- **实测**：本地起服务三题真跑（端口冲突 → 冲突提示 + 5 条引用 + `mode=extractive`；整理流程 → 5 条引用无冲突；无依据 → `low_confidence=true`、`refused=true` 拒答）；另用本地 llama.cpp 0.5B（端口 8080，`MEMLAYERS_LLM_*` 指向它）验证 `mode=llm` 分支真实返回；390px 视口 `scrollWidth == clientWidth` 无溢出。后端接口契约、检索参数、评估集与 `sample-vault/` 均未改动。
+
 ### M8 段1：问答后端 `/ask`（LLM 抽象 + 摘录式降级）
 
 - **新增 `POST /ask`**（`backend/answer.py` + `backend/app.py`）：请求 `{"q", "k"}`（`k` 1-20，默认 5），内部固定走 M6 hybrid 检索（检索参数与评估集未动），返回 `answer` / `citations[]`（编号 `n` 与回答引用 `[n]` 对应，带 `path`/`title_chain`/`layer`/`verified`/`freshness`/`stale`/`snippet`/冲突字段）/ `conflict`（`detected`/`count`/`groups`/`message`）/ `low_confidence` / `mode`（`llm` / `extractive`），另回显 `refused`/`degraded`/`degrade_reason`/`degrade_detail`。

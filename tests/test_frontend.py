@@ -162,3 +162,47 @@ def test_index_respects_reduced_motion_and_visible_focus():
     # 移动端不溢出的防线：窄屏单列 + 长文本可断行
     assert "max-width: 520px" in html
     assert "overflow-wrap: anywhere" in html
+
+
+def test_index_has_ask_controls_and_examples():
+    """M8 段2：问答区锚点：问题输入框、提问/重建索引按钮、结果与反馈容器、三题示例。"""
+    html = client.get("/").text
+    assert 'data-anchor="ask"' in html
+    assert 'data-anchor="ask-input"' in html
+    assert 'id="ask-input"' in html
+    assert 'id="ask-submit"' in html
+    assert 'id="ask-index"' in html
+    assert 'data-anchor="ask-result"' in html
+    assert 'id="ask-feedback"' in html
+    for q in ("本地端口到底是 11434 还是 8080？", "每周记忆整理流程是什么？", "林小满的银行卡号是多少？"):
+        assert q in html
+    # 三题示例分别标出冲突 / 流程 / 无依据
+    for kind in ("冲突", "流程", "无依据"):
+        assert kind in html
+
+
+def test_index_wires_ask_api_and_renders_answer_blocks():
+    """M8 段2：前端调 POST /ask 与 /index/rebuild，渲染引用出处/冲突提示/不知道态/mode。"""
+    html = client.get("/").text
+    assert "postJSON('/ask'" in html
+    assert "postJSON('/index/rebuild')" in html
+    # 引用出处字段：标题链 + 路径 + layer + freshness + verified + 片段
+    for token in ("citations", "title_chain", "layer-badge", "dot ' + esc(fkey)", "verified", "snippet", "ask-cite-path"):
+        assert token in html
+    # 冲突提示：冲突组 + preferred + 被取代
+    assert "conflict.groups" in html
+    assert "preferred" in html
+    assert "被取代" in html
+    # low_confidence 明确「不知道」态
+    assert "low_confidence" in html
+    assert "不知道" in html
+    assert "low_confidence_reason" in html
+    # mode 徽标区分 llm / 摘录式，并显示降级原因
+    assert "mode: " in html
+    assert "extractive" in html and "llm" in html
+    assert "degrade_reason" in html
+    # 沿用现有令牌弹窗与液态玻璃样式
+    assert "authFetch(" in html
+    assert "ask-panel" in html
+    # 引用路径点击可展开条目详情
+    assert "openDetail(id)" in html

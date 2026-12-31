@@ -58,6 +58,7 @@ python -m backend.app
 - **记忆条目与详情**：表格展示标题/路径/标签/verified/保鲜，点击行展开正文与 warnings。
 - **投喂判定**：输入一句话或点四类示例（易腐/约束/流程/判不了）→「判定」调 `POST /feed` 只给结论不落盘 →「写入沙盒」才落盘 →「重置沙盒」调 `POST /sandbox/reset` 恢复初始。
 - **dream 归并**：点「预览归并」调 `POST /dream/preview` 显示 diff（旧句红删线、新句绿、受影响文件与 verified 更新说明；无冲突时显示明确空状态）→「应用到沙盒」调 `POST /dream/apply` 只写沙盒并刷新四层板/条目表/保鲜计数 → 再次预览应显示无冲突 → 重置沙盒后冲突对恢复。
+- **记忆问答**：输入问题（或点冲突/流程/无依据三题示例）→「提问」调 `POST /ask`，展示回答、`mode` 徽标（`llm` 生成 / `extractive` 摘录式降级）、引用出处列表（编号 + 标题链 + 路径 + layer + 保鲜档位 + verified 徽标，点路径可展开条目详情）、冲突提示（冲突组、preferred 与取代关系）、`low_confidence` 时的「不知道」态与降级原因；「重建索引」按钮调 `POST /index/rebuild` 现建索引（首次没索引时 `/ask` 会返回 400 提示先建索引）。
 - **移动端与无障碍**：390px 宽单列不溢出；键盘焦点可见；尊重 `prefers-reduced-motion`。
 
 ## 页面截图
@@ -93,6 +94,18 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 ![移动端 390px 宽单列布局](docs/assets/mobile.png)
 
 390px 视口下单列排布不溢出。
+
+### 记忆问答
+
+![记忆问答：mode 徽标、冲突提示与引用出处列表](docs/assets/ask.png)
+
+问「本地端口到底是 11434 还是 8080？」→ 顶部徽标标明 `mode: extractive 摘录式` 与降级原因 → 冲突提示给出 preferred（verified 较新）与被取代条目 → 引用出处列表带路径、标题链、layer、保鲜与 verified 徽标（此图未配置 LLM，走摘录式降级；配置 `MEMLAYERS_LLM_*` 后同一位置显示 `mode: llm 生成`）。
+
+### 记忆问答移动端
+
+![记忆问答 390px 单列不溢出](docs/assets/ask-mobile.png)
+
+390px 视口下问答区单列排布、长路径与冲突组徽标换行不溢出。
 
 ### 环境变量
 
@@ -164,7 +177,7 @@ curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=vector"
 curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=keyword"
 ```
 
-检索口径：RRF 融合 `k=60`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.7` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 有两道判定（OR，任一触发即拒答）：① top-1 分数/距离阈值（hybrid top-1 < `0.022`、keyword top-1 < `0.011`、vector top-1 距离 > `0.558`，2026-12-31 评估集校准）；② 查询覆盖率（内容字符覆盖率在返回 top-k 正文与全库正文均 < `0.65`，拦「实体命中但所问属性不在库内」的无依据题）。响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与 `low_confidence_thresholds`，依据见 `docs/eval-log.md`。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
+检索口径：RRF 融合 `k=30`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.85` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 有两道判定（OR，任一触发即拒答）：① top-1 分数/距离阈值（hybrid top-1 < `0.054`、keyword top-1 < `0.027`、vector top-1 距离 > `0.558`，2026-12-31 评估集校准）；② 查询覆盖率（内容字符覆盖率在返回 top-k 正文与全库正文均 < `0.65`，拦「实体命中但所问属性不在库内」的无依据题）。响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与 `low_confidence_thresholds`，依据见 `docs/eval-log.md`。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
 
 ## M8 问答后端 curl 实测
 
@@ -188,6 +201,30 @@ python -m backend.app
 - LLM 配置走环境变量 `MEMLAYERS_LLM_BASE_URL` / `MEMLAYERS_LLM_MODEL` / `MEMLAYERS_LLM_API_KEY`（可选）/ `MEMLAYERS_LLM_TIMEOUT`（可选，默认 60s），OpenAI 兼容 `/v1/chat/completions`。未配置或调用失败（超时/非 200/空回答）时摘录式降级（top-k 片段 + 出处，不生成），接口不报错、不回显密钥。
 - 回答口径：只依据检索片段并带引用；冲突必须指出并以 preferred 为准；`low_confidence` 时确定性拒答「不知道」并展示最接近出处（不调用 LLM，不自由发挥补齐）；`stale` 来源在回答与引用里标注可能过期。
 - 鉴权与沙盒沿用：`/ask` 纳入可选 Bearer token 保护；索引仍在沙盒目录，不动 `sample-vault/` 原件。
+
+### 前端问答区
+
+页面最下方「记忆问答」玻璃面板（沿用同一套液态玻璃样式与 CSS token，无构建、无外链 CDN）：
+
+- 输入问题或点三题示例（冲突 / 流程 / 无依据），点「提问」或回车 → `POST /ask`（`{"q": ..., "k": 5}`）；
+- 结果区顶部徽标标明 `mode: llm 生成` 或 `mode: extractive 摘录式`，并显示降级原因（如 `no_llm_config` / `llm_error`）与 `low_confidence` 徽标；
+- 回答正文下方是「引用出处（N）」列表：编号、标题链、可点的路径（点开即在详情面板查看该条目）、`layer` 徽标、保鲜档位点（新鲜/临期/过期/缺 verified）、`verified`、以及 `stale` 的「可能过期」标记与冲突的 preferred / 被取代标记；
+- 命中冲突对时单独给出「冲突提示」块：冲突组、preferred（verified 较新）与它取代的条目；
+- `low_confidence` 时给出明确的红色「不知道」态说明（含原因 `low_confidence_reason`），回答与出处仅供人工判断；
+- 「重建索引」按钮调 `POST /index/rebuild` 并回报 chunk 数 / 重算与跳过篇数 / 模型与维度；
+- 设了 `MEMLAYERS_TOKEN` 时沿用页面已有的 401 令牌弹窗逻辑（`localStorage` 存 `memlayers_token`，请求统一走 `authFetch` 带 `Authorization` 头）。
+
+### 第二期评估结果（评估集 v1.0，30 题，基准日 2026-12-31）
+
+命令：`python eval/run_eval.py --date 2026-12-31 --json eval/results/m8-precal-rescaled.json`（配置快照：RRF k=30 / stale 0.85 / coverage_min 0.65 / bge-small-zh-v1.5 512 维 / 13 chunk）。详细数据见 `docs/eval-log.md`。
+
+| 模式 | Recall@5 | 引用正确率 | 冲突处理正确率 | 无依据拒答率 | p50 延迟(ms) |
+|---|---|---|---|---|---|
+| hybrid | **0.94** | 0.92 | **1.0** | **1.0** | 7.78 |
+| keyword | 0.92 | 0.88 | 1.0 | 1.0 | 2.34 |
+| vector | 0.92 | 0.88 | 1.0 | 1.0 | 7.11 |
+
+25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19），不在问答层范围。
 
 ## 安全说明
 

@@ -470,11 +470,83 @@
     font-size: 13px; color: var(--muted);
   }
 
+  /* M8 问答区：问题输入 + 回答 + 引用出处 + 冲突提示 + 不知道态 */
+  .ask-panel { padding: 22px 24px 22px; }
+  .ask-examples { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .ask-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: stretch; }
+  #ask-input {
+    flex: 1 1 300px; min-width: 0;
+    font: inherit; font-size: 13.5px; color: var(--text);
+    padding: 11px 14px; border-radius: 12px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .28);
+  }
+  .ask-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .ask-feedback { margin: 12px 0 0; font-size: 12.5px; color: var(--emerald); }
+  .ask-feedback.error { color: var(--stale); }
+  .ask-feedback[hidden] { display: none; }
+  .ask-result {
+    margin-top: 16px; padding: 16px 18px; border-radius: 12px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .22);
+  }
+  .ask-result[hidden] { display: none; }
+  .ask-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ask-mode-badge.llm { color: var(--emerald); border-color: rgba(52, 211, 153, .45); }
+  .ask-mode-badge.extractive { color: var(--aging); border-color: rgba(245, 185, 66, .45); }
+  .ask-unknown-badge { color: var(--stale); border-color: rgba(248, 113, 113, .45); }
+  .ask-conflict-badge { color: var(--aging); border-color: rgba(245, 185, 66, .45); }
+  .ask-answer {
+    margin: 12px 0 0; padding: 14px 16px; border-radius: 12px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .28);
+    font-family: var(--mono); font-size: 13px; line-height: 1.75; color: #dfe6e2;
+    white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+  }
+  .ask-box {
+    margin-top: 12px; padding: 12px 16px; border-radius: 12px;
+    border: 1px solid rgba(245, 185, 66, .3); background: rgba(245, 185, 66, .06);
+    font-size: 12.5px; color: #f3d9a4;
+  }
+  .ask-box.unknown {
+    border-color: rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .07);
+    color: #fecaca;
+  }
+  .ask-box-title { font-weight: 500; letter-spacing: .04em; margin-bottom: 6px; }
+  .ask-conflict-pair {
+    display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+    margin-top: 4px; font-size: 12.5px;
+  }
+  .ask-conflict-pair .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .ask-conflict-pair .chip, .ask-cite .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .ask-cites-title {
+    margin: 16px 0 0; font-size: 11px; letter-spacing: .12em;
+    text-transform: uppercase; color: var(--faint);
+  }
+  .ask-cites { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .ask-cite {
+    padding: 12px 14px; border-radius: 10px;
+    border: 1px solid var(--hair); background: rgba(255, 255, 255, .02);
+  }
+  .ask-cite-head { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ask-cite-sub { margin-top: 6px; }
+  .ask-cite-n { font-family: var(--mono); font-size: 12px; color: var(--emerald); }
+  .ask-cite-title { font-size: 13.5px; color: var(--text); word-break: break-word; }
+  .ask-cite-path {
+    background: none; border: 0; padding: 0; cursor: pointer; text-align: left;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+    text-decoration: underline dotted; word-break: break-all;
+  }
+  .ask-cite-path:hover { color: var(--emerald); }
+  .ask-cite-snippet {
+    margin: 8px 0 0; font-family: var(--mono); font-size: 12px; line-height: 1.65;
+    color: var(--muted); white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+  }
+  .ask-stale-flag { color: var(--stale); border-color: rgba(248, 113, 113, .4); }
+
   /* 键盘焦点可见（按钮/输入框/滑杆） */
   button:focus-visible, textarea:focus-visible, input:focus-visible {
     outline: 2px solid var(--emerald); outline-offset: 2px;
   }
   #feed-input:focus-visible { outline-offset: 1px; }
+  #ask-input:focus-visible { outline-offset: 1px; }
 
   /* 尊重 prefers-reduced-motion：关闭位移与过渡动画 */
   @media (prefers-reduced-motion: reduce) {
@@ -499,7 +571,7 @@
   }
   @media (max-width: 520px) {
     .layers { grid-template-columns: 1fr; }
-    .table-panel, .detail-panel, .timeline-panel, .feed-panel, .dream-panel { padding: 18px 16px; }
+    .table-panel, .detail-panel, .timeline-panel, .feed-panel, .dream-panel, .ask-panel { padding: 18px 16px; }
     .status { font-size: 11px; max-width: 100%; }
     .slider-row { gap: 8px; }
     .filter-bar { align-items: flex-start; }
@@ -666,6 +738,34 @@
       <p class="dream-feedback" id="dream-feedback" data-anchor="dream-feedback" hidden></p>
     </div>
     <div class="dream-result" id="dream-result" data-anchor="dream-result" hidden></div>
+  </section>
+
+  <section class="glass ask-panel" id="ask" data-anchor="ask">
+    <div class="panel-head">
+      <h2>记忆问答</h2>
+      <span class="filter-note">POST /ask · hybrid 检索 + 强制引用；未配置 LLM 时摘录式降级</span>
+    </div>
+    <div class="ask-examples" data-anchor="ask-examples">
+      <button class="example-btn ask-example" type="button" data-q="本地端口到底是 11434 还是 8080？">
+        <span class="example-kind">冲突</span>本地端口到底是 11434 还是 8080？
+      </button>
+      <button class="example-btn ask-example" type="button" data-q="每周记忆整理流程是什么？">
+        <span class="example-kind">流程</span>每周记忆整理流程是什么？
+      </button>
+      <button class="example-btn ask-example" type="button" data-q="林小满的银行卡号是多少？">
+        <span class="example-kind">无依据</span>林小满的银行卡号是多少？
+      </button>
+    </div>
+    <div class="ask-row">
+      <input id="ask-input" data-anchor="ask-input" type="text" autocomplete="off"
+             placeholder="问一个库里的问题，例如：本地端口到底是 11434 还是 8080？" aria-label="问答问题">
+      <div class="ask-actions">
+        <button class="btn primary" id="ask-submit" data-anchor="ask-submit" type="button">提问</button>
+        <button class="btn" id="ask-index" data-anchor="ask-index" type="button">重建索引</button>
+      </div>
+    </div>
+    <p class="ask-feedback" id="ask-feedback" data-anchor="ask-feedback" hidden></p>
+    <div class="ask-result" id="ask-result" data-anchor="ask-result" hidden></div>
   </section>
 
   <section class="glass detail-panel" id="detail" data-anchor="detail" hidden>
@@ -1289,6 +1389,145 @@
       }).finally(function () { setDreamBusy(false); });
     }
 
+    /* M8 问答区：POST /ask → 回答 + 引用出处（路径/标题链/layer/保鲜徽标）+ 冲突提示 + 不知道态 */
+    function setAskFeedback(text, isError) {
+      var el = $('#ask-feedback');
+      if (!el) return;
+      el.hidden = !text;
+      el.textContent = text || '';
+      el.classList.toggle('error', !!isError);
+    }
+
+    function setAskBusy(busy) {
+      ['#ask-submit', '#ask-index'].forEach(function (sel) {
+        var el = document.querySelector(sel);
+        if (el) el.disabled = busy;
+      });
+    }
+
+    /* 引用保鲜档位：stale / verified_missing 优先，其次用后端 freshness 字段 */
+    function citeFreshness(c) {
+      if (c.stale || c.freshness === 'stale') return 'stale';
+      if (c.verified_missing || c.freshness === 'missing') return 'missing';
+      return c.freshness === 'aging' ? 'aging' : 'fresh';
+    }
+
+    function renderAskResult(d) {
+      var box = $('#ask-result');
+      var mode = d.mode === 'llm' ? 'llm' : 'extractive';
+      var low = !!d.low_confidence;
+      var conflictOn = !!(d.conflict && d.conflict.detected);
+      box.hidden = false;
+      box.dataset.mode = mode;
+      box.dataset.lowConfidence = low ? 'true' : 'false';
+      box.dataset.conflict = conflictOn ? 'true' : 'false';
+      box.dataset.refused = d.refused ? 'true' : 'false';
+
+      var meta =
+        '<span class="chip ask-mode-badge ' + mode + '">mode: ' + (mode === 'llm' ? 'llm 生成' : 'extractive 摘录式') + '</span>' +
+        '<span class="chip">hybrid · k=' + esc(d.k != null ? d.k : '—') + '</span>';
+      if (d.degraded && d.degrade_reason) {
+        meta += '<span class="chip">降级原因 ' + esc(d.degrade_reason) + '</span>';
+      }
+      if (low) meta += '<span class="chip ask-unknown-badge">low_confidence · 不知道</span>';
+      if (conflictOn) meta += '<span class="chip ask-conflict-badge">冲突 ' + esc((d.conflict.groups || []).length) + ' 组</span>';
+
+      var unknownHtml = low
+        ? '<div class="ask-box unknown"><div class="ask-box-title">不知道：现有记忆中没有足够依据</div>' +
+          '<div>low_confidence' + (d.low_confidence_reason ? '（原因：' + esc(d.low_confidence_reason) + '）' : '') +
+          '，以下仅列最接近的出处供人工判断，不能当作答案依据。</div></div>'
+        : '';
+
+      var conflictHtml = '';
+      if (conflictOn && !low) {  /* 拒答态只保留引用的冲突标记，不再弹「以 preferred 为准」避免误导 */
+        var groups = (d.conflict.groups || []).map(function (g) {
+          return '<div class="ask-conflict-pair">' +
+            '<span class="chip">' + esc(g.group || '冲突组') + '</span>' +
+            '<span>preferred：<span class="mono">' + esc(g.preferred_path || '缺失') + '</span>' +
+              '（verified ' + esc(g.preferred_verified || '缺失') + '）</span>' +
+            '<span>← 取代 <span class="mono">' + esc(g.superseded_path || '缺失') + '</span>' +
+              '（verified ' + esc(g.superseded_verified || '缺失') + '）</span>' +
+          '</div>';
+        }).join('');
+        conflictHtml = '<div class="ask-box"><div class="ask-box-title">冲突提示（以 preferred 为准）</div>' +
+          (d.conflict.message ? '<div>' + esc(d.conflict.message) + '</div>' : '') + groups + '</div>';
+      }
+
+      var cites = d.citations || [];
+      var citesHtml;
+      if (!cites.length) {
+        citesHtml = '<div class="empty">无命中片段</div>';
+      } else {
+        citesHtml = '<div class="ask-cites">' + cites.map(function (c) {
+          var fkey = citeFreshness(c);
+          var flabel = FRESH_LABEL[fkey] || fkey;
+          var chain = (c.title_chain && c.title_chain.length ? c.title_chain.join(' › ') : (c.path || '—'));
+          var badges =
+            '<span class="chip"><i class="dot ' + esc(fkey) + '"></i>' + esc(flabel) + '</span>' +
+            '<span class="layer-badge ' + esc(c.layer || '') + '">' + esc(c.layer || '—') + '</span>' +
+            '<span class="chip">verified ' + esc(c.verified || '缺失') + '</span>';
+          if (c.stale) badges += '<span class="chip ask-stale-flag">可能过期</span>';
+          if (c.preferred === true) badges += '<span class="chip">冲突 · preferred（以此为准）</span>';
+          else if (c.preferred === false) badges += '<span class="chip">冲突 · 被取代</span>';
+          return '<div class="ask-cite" data-path="' + esc(c.path || '') + '">' +
+            '<div class="ask-cite-head">' +
+              '<span class="ask-cite-n">[' + esc(c.n) + ']</span>' +
+              '<span class="ask-cite-title">' + esc(chain) + '</span>' +
+            '</div>' +
+            '<div class="ask-cite-head ask-cite-sub">' +
+              '<button class="ask-cite-path" type="button" data-cite-path="' + esc(c.path || '') + '">' + esc(c.path || '—') + '</button>' +
+              badges +
+            '</div>' +
+            (c.snippet ? '<p class="ask-cite-snippet">' + esc(c.snippet) + '</p>' : '') +
+          '</div>';
+        }).join('') + '</div>';
+      }
+
+      box.innerHTML =
+        '<div class="ask-meta">' + meta + '</div>' +
+        unknownHtml +
+        conflictHtml +
+        '<pre class="ask-answer">' + esc(d.answer || '') + '</pre>' +
+        '<div class="ask-cites-title">引用出处（' + cites.length + '）</div>' +
+        citesHtml;
+    }
+
+    function doAsk() {
+      var input = $('#ask-input');
+      var q = ((input && input.value) || '').trim();
+      if (!q) {
+        setAskFeedback('先输入一个问题，或点上方示例填入', true);
+        return;
+      }
+      setAskFeedback('');
+      setAskBusy(true);
+      postJSON('/ask', { q: q, k: 5 }).then(function (d) {
+        renderAskResult(d);
+        if (d.low_confidence) {
+          setAskFeedback('低置信度：已明确拒答，仅展示最接近出处，供人工判断', false);
+        } else if (d.mode === 'llm') {
+          setAskFeedback('已回答（mode=llm，引用编号对应下方出处）', false);
+        } else {
+          setAskFeedback('已回答（mode=extractive 摘录式降级，未调用 LLM）', false);
+        }
+      }).catch(function (err) {
+        setAskFeedback('提问失败：' + err.message, true);
+      }).finally(function () { setAskBusy(false); });
+    }
+
+    function doIndexRebuild() {
+      setAskFeedback('');
+      setAskBusy(true);
+      postJSON('/index/rebuild').then(function (d) {
+        setAskFeedback('索引已就绪：chunk ' + (d.chunk_count != null ? d.chunk_count : '—') +
+          '，重算 ' + (d.rebuilt_files != null ? d.rebuilt_files : '—') + ' 篇 / 跳过 ' +
+          (d.skipped_files != null ? d.skipped_files : '—') + ' 篇（' +
+          (d.embedding_model || '—') + '，' + (d.embedding_dim || '—') + ' 维）', false);
+      }).catch(function (err) {
+        setAskFeedback('重建索引失败：' + err.message, true);
+      }).finally(function () { setAskBusy(false); });
+    }
+
     /* 指针跟随高光：更新 --mx / --my */
     document.addEventListener('pointermove', function (e) {
       var el = e.target && e.target.closest ? e.target.closest('.glass') : null;
@@ -1359,6 +1598,39 @@
       if (dreamPreviewBtn) dreamPreviewBtn.addEventListener('click', doDreamPreview);
       var dreamApplyBtn = $('#dream-apply');
       if (dreamApplyBtn) dreamApplyBtn.addEventListener('click', doDreamApply);
+
+      /* 问答区：示例填入 + 提问（Enter 同提交）+ 重建索引；引用路径点击展开条目详情 */
+      document.querySelectorAll('.ask-example').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var input = $('#ask-input');
+          if (!input) return;
+          input.value = btn.dataset.q || '';
+          setAskFeedback('');
+          input.focus();
+        });
+      });
+      var askBtn = $('#ask-submit');
+      if (askBtn) askBtn.addEventListener('click', doAsk);
+      var askInput = $('#ask-input');
+      if (askInput) {
+        askInput.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            doAsk();
+          }
+        });
+      }
+      var indexBtn = $('#ask-index');
+      if (indexBtn) indexBtn.addEventListener('click', doIndexRebuild);
+      var askResult = $('#ask-result');
+      if (askResult) {
+        askResult.addEventListener('click', function (e) {
+          var btn = e.target && e.target.closest ? e.target.closest('.ask-cite-path') : null;
+          if (!btn) return;
+          var id = btn.dataset.citePath;
+          if (id) openDetail(id);
+        });
+      }
     }
 
     function init() {
