@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import embedding
+from .answer import answer_question
 from .dream import build_plan, plan_to_dict, snippet_after
 from .indexer import index_path, rebuild_index
 from .parser import Layer, MemoryEntry, parse_vault
@@ -57,6 +58,7 @@ _PROTECTED_PREFIXES = (
     "/sandbox",
     "/index",
     "/search",
+    "/ask",
 )
 
 # 启动闸门提示：暴露到非 loopback 接口却未设 token
@@ -578,6 +580,33 @@ def get_search(
     embedder = None if mode == "keyword" else embedding.make_embedder()
     try:
         return search_index(db, q, k=k, mode=mode, embedder=embedder)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class AskRequest(BaseModel):
+    """POST /ask 请求体：q 必填，k 为 hybrid 检索条数（默认 5）。"""
+
+    q: str = Field(..., min_length=1, description="问题文本")
+    k: int = Field(default=5, ge=1, le=20, description="送入回答的检索片段条数（1-20）")
+
+
+@app.post("/ask")
+def post_ask(req: AskRequest) -> dict:
+    """问答接口：hybrid 检索 + 有依据回答（带引用）；未配置/失败时摘录式降级。
+
+    返回 answer、citations（编号与回答引用对应）、conflict 冲突提示、
+    low_confidence 与 mode（llm / extractive）。low_confidence 时确定性拒答，不调用 LLM。
+    LLM 配置走 MEMLAYERS_LLM_BASE_URL / MEMLAYERS_LLM_MODEL / MEMLAYERS_LLM_API_KEY（可选）。
+    """
+    query = req.q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="查询文本不能为空")
+    db = index_path()
+    if not db.is_file():
+        raise HTTPException(status_code=400, detail="索引尚未建立，请先 POST /index/rebuild")
+    try:
+        return answer_question(db, query, k=req.k, embedder=embedding.make_embedder())
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

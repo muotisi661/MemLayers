@@ -4,6 +4,15 @@
 
 ## 未发布
 
+### M8 段1：问答后端 `/ask`（LLM 抽象 + 摘录式降级）
+
+- **新增 `POST /ask`**（`backend/answer.py` + `backend/app.py`）：请求 `{"q", "k"}`（`k` 1-20，默认 5），内部固定走 M6 hybrid 检索（检索参数与评估集未动），返回 `answer` / `citations[]`（编号 `n` 与回答引用 `[n]` 对应，带 `path`/`title_chain`/`layer`/`verified`/`freshness`/`stale`/`snippet`/冲突字段）/ `conflict`（`detected`/`count`/`groups`/`message`）/ `low_confidence` / `mode`（`llm` / `extractive`），另回显 `refused`/`degraded`/`degrade_reason`/`degrade_detail`。
+- **LLM 接入走环境变量抽象**：`MEMLAYERS_LLM_BASE_URL` / `MEMLAYERS_LLM_MODEL` / `MEMLAYERS_LLM_API_KEY`（可选）/ `MEMLAYERS_LLM_TIMEOUT`（可选，默认 60s），OpenAI 兼容 `/v1/chat/completions`（支持裸地址、`.../v1`、`.../v1/chat/completions` 三种写法）。BASE_URL 或 MODEL 缺任一项视为未配置；未配置或调用失败（超时/非 200/缺字段/空回答）时摘录式降级（top-k 片段 + 出处，不生成），接口仍 200、错误详情截断且不回显密钥。
+- **回答口径**（prompt 与降级文案同时落实）：只依据检索片段并带引用编号；冲突对命中必须指出冲突并以 `preferred`（verified 较新）为准；`low_confidence` 时确定性拒答「不知道」并列出最接近出处（不调用 LLM，不自由发挥补齐）；`stale` 来源在回答与引用里标注可能过期（`citations[].stale`）。
+- **鉴权与沙盒**：`/ask` 纳入可选 Bearer token 保护（`/ask` 前缀）；索引仍在沙盒目录，`sample-vault/` 原件未动（测试校验哈希）。
+- **文档**：README 新增 M8 `/ask` 说明与环境变量表；新增 `.env.example`（全占位符）。
+- **测试**：新增 `tests/test_ask.py`（摘录降级、冲突提示与 preferred、无依据拒答不调 LLM、stale 标注、mock LLM 引用齐全与 prompt 口径、LLM 失败/空回答/密钥回显降级、HTTP 客户端请求形状、鉴权/参数校验/无索引 400），pytest 全过、ruff 干净。
+
 ### M8 前置：low_confidence 分数阈值按 k=30 重校
 
 - **阈值重校**（`backend/search.py`）：RRF k=60 → 30 后融合分尺度约翻倍，按 k=30 / stale 0.85 重新校准分数兜底：`hybrid_min_score` 0.022 → **0.054**（支持题 top-1 最低 0.054839，F04）、`keyword_min_score` 0.011 → **0.027**（支持题最低 0.027419，F04）；`vector_max_distance` 不经过 RRF，复核维持 **0.558**。取法沿用 M6「支持题零误拒」上界下方。覆盖率口径 `COVERAGE_MIN=0.65` 不动。

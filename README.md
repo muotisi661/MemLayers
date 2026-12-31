@@ -103,6 +103,10 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 | `MEMLAYERS_HOST` / `MEMLAYERS_PORT` | `127.0.0.1` / `8000` | 监听地址 |
 | `MEMLAYERS_TOKEN` | 未设（不鉴权） | 可选访问令牌；设定后 API 要求 `Authorization: Bearer <token>`，静态页与 `/health` 豁免 |
 | `MEMLAYERS_INDEX_PATH` | `.sandbox/index.sqlite` | M6 检索索引单文件 SQLite（落沙盒目录，已 `.gitignore`） |
+| `MEMLAYERS_LLM_BASE_URL` | 未设（摘录式降级） | M8 问答 LLM 地址（OpenAI 兼容，如 `http://127.0.0.1:8080/v1`）；与 MODEL 同时设置才启用 |
+| `MEMLAYERS_LLM_MODEL` | 未设（摘录式降级） | M8 问答 LLM 模型名 |
+| `MEMLAYERS_LLM_API_KEY` | 未设（不发鉴权头） | 可选；设置后以 `Authorization: Bearer *** 调用 LLM |
+| `MEMLAYERS_LLM_TIMEOUT` | `60` | 可选；LLM 请求超时秒数 |
 
 ### 沙盒与读写口径
 
@@ -146,6 +150,7 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `POST /sandbox/reset` | 清空沙盒并从源重新复制 |
 | `POST /index/rebuild` | M6 检索索引增量重建（按文件 hash 只重算变更篇；返回 chunk 数、耗时、模型名、维度、跳过数） |
 | `GET /search?q=&k=&mode=` | M6 三模式检索（`hybrid`/`vector`/`keyword`；RRF k=60、保鲜降权、冲突标注、`low_confidence`） |
+| `POST /ask` | M8 问答后端（内部走 hybrid 检索；返回 `answer`/`citations`/`conflict`/`low_confidence`/`mode`；LLM 未配置或失败时摘录式降级） |
 
 ### M6 混合检索 curl 实测
 
@@ -161,11 +166,34 @@ curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=keyword"
 
 检索口径：RRF 融合 `k=60`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.7` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 有两道判定（OR，任一触发即拒答）：① top-1 分数/距离阈值（hybrid top-1 < `0.022`、keyword top-1 < `0.011`、vector top-1 距离 > `0.558`，2026-12-31 评估集校准）；② 查询覆盖率（内容字符覆盖率在返回 top-k 正文与全库正文均 < `0.65`，拦「实体命中但所问属性不在库内」的无依据题）。响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与 `low_confidence_thresholds`，依据见 `docs/eval-log.md`。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
 
+## M8 问答后端 curl 实测
+
+```bash
+# 1）先建索引（同 M6），再提问；未配置 LLM 时自动摘录式降级（mode=extractive）
+curl -X POST http://127.0.0.1:8000/index/rebuild
+curl -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json" \
+  -d "{\"q\": \"本地端口到底是 11434 还是 8080？\", \"k\": 5}"
+
+# 2）接入 OpenAI 兼容本地模型（示例占位符，按需替换；不要提交真实密钥）
+export MEMLAYERS_LLM_BASE_URL="http://127.0.0.1:8080/v1"
+export MEMLAYERS_LLM_MODEL="<model-name>"
+export MEMLAYERS_LLM_API_KEY="<optional-api-key>"
+python -m backend.app
+```
+
+`POST /ask` 口径：
+
+- 请求 `{"q": "问题", "k": 5}`（`k` 1-20，默认 5）；内部固定走 hybrid 检索（不改检索参数与评估集）。
+- 响应：`answer`（回答文本）、`citations[]`（编号 `n` 与回答里的 `[n]` 对应，含 `path`/`title_chain`/`layer`/`verified`/`freshness`/`stale`/`snippet`/冲突字段）、`conflict`（`detected`/`groups`/`message`，命中冲突对时指出并以 `preferred` 即 verified 较新者为准）、`low_confidence`、`mode`（`llm` 生成 / `extractive` 摘录降级），另有 `refused`/`degraded`/`degrade_reason`/`degrade_detail`。
+- LLM 配置走环境变量 `MEMLAYERS_LLM_BASE_URL` / `MEMLAYERS_LLM_MODEL` / `MEMLAYERS_LLM_API_KEY`（可选）/ `MEMLAYERS_LLM_TIMEOUT`（可选，默认 60s），OpenAI 兼容 `/v1/chat/completions`。未配置或调用失败（超时/非 200/空回答）时摘录式降级（top-k 片段 + 出处，不生成），接口不报错、不回显密钥。
+- 回答口径：只依据检索片段并带引用；冲突必须指出并以 preferred 为准；`low_confidence` 时确定性拒答「不知道」并展示最接近出处（不调用 LLM，不自由发挥补齐）；`stale` 来源在回答与引用里标注可能过期。
+- 鉴权与沙盒沿用：`/ask` 纳入可选 Bearer token 保护；索引仍在沙盒目录，不动 `sample-vault/` 原件。
+
 ## 安全说明
 
 - **默认仅本机可用**：服务默认只监听 `127.0.0.1`，不设 token 时所有接口对回环地址开放，适合本地个人使用与演示。
 - **暴露到网络必须设 token**：把 `MEMLAYERS_HOST` 设为非 loopback 地址（如 `0.0.0.0` 或局域网 IP）前，必须设置 `MEMLAYERS_TOKEN`；否则 `python -m backend.app` 会直接打印错误并拒绝启动（退出码 2）。
-- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`、`/index/*`、`/search`）要求请求头 `Authorization: Bearer *** `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
+- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`、`/index/*`、`/search`、`/ask`）要求请求头 `Authorization: Bearer *** `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
 
   ```bash
   export MEMLAYERS_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
