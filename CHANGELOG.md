@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### M7 段2：检索参数调优 + 漏召回分析（收官段）
+
+- **默认参数调整**（`backend/search.py`）：RRF `k` 60 → **30**；保鲜降权 stale 系数 0.7 → **0.85**（fresh 1.0 / aging 0.9 / missing 1.0 不变）。依据：12 组参数网格（stale 0.5/0.7/0.85/1.0 × RRF k 30/60/100，每组重跑 30 题三模式）里 hybrid Recall@5 0.94 / 引用正确率 0.92 并列第一且冲突/拒答均 1.0；该组合把 vector 路 Recall@5 0.82 → 0.92、引用正确率 0.76 → 0.88（hybrid/keyword 零回退）。stale=1.0 因冲突正确率掉到 0.8 被淘汰。全表见 `docs/eval-log.md`，扫描脚本 `eval/sweep_m7.py`。
+- **漏召回根因（F12/X19，`archive/old-port-note.md`）**：非切分、非层权重、非措辞问题——archive chunk 在 keyword 与 vector 两路均排第 1，但 `verified` 超 90 天判 stale 乘 0.7 后（0.022951）低于 RRF k=60 两路第 2 的 fresh chunk（0.032258，名次分差仅 1.6%）。属过期记录按设计降权的预期语义，如实标注为已知未命中，未硬凑。
+- **评估（公开集 30 题，三模式重跑）**：hybrid Recall@5 0.94 / 引用 0.92 / 冲突 1.0 / 拒答 1.0（与段1 持平）；keyword 0.92 / 0.88 / 1.0 / 1.0（持平）；vector 0.92 / 0.88 / 1.0 / 1.0（段1 为 0.82 / 0.76 / 1.0 / 1.0）；25 道支持题 0 误拒。未命中：keyword F12/X13/X19、hybrid F12/X19、vector F12/X14/X19。
+- **测试**：同步默认参数断言（stale 0.85）与 low_confidence reason 允许值（含 `coverage_below_threshold`）；pytest 全过、ruff 干净。
+
 ### M7 段1：无依据拒答改进（查询覆盖率第二道判定）
 
 - **`/search` 新增覆盖率判定**：`low_confidence` 在原有 top-1 分数/距离阈值之外，增加查询内容字符覆盖率判定（OR 关系，任一触发即拒答）。查询内容字符在返回 top-k 正文与索引全库正文的覆盖率都低于 `COVERAGE_MIN=0.65` 时判 `coverage_below_threshold`，拦「实体命中（库内人物）但所问属性不在库内（银行卡号/生日/手机号）」的无依据题。

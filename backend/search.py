@@ -1,8 +1,8 @@
 """M6 段2 检索：三模式（hybrid/vector/keyword）融合、保鲜降权、冲突标注、无依据降级。
 
 口径（M6 设计文档 §4-§6）：
-- 融合：Reciprocal Rank Fusion，k=60，只用两路名次不用原始分；
-- 保鲜降权：最终分 = RRF 分 × 系数，fresh 1.0 / aging 0.9 / stale 0.7 /
+- 融合：Reciprocal Rank Fusion，k=30（M7 段2 扫描选定），只用两路名次不用原始分；
+- 保鲜降权：最终分 = RRF 分 × 系数，fresh 1.0 / aging 0.9 / stale 0.85 /
   missing 1.0 且标注缺 verified；freshness 按请求日现算，不落盘；
 - layer 不参与排序，只随结果返回；
 - 冲突对：同主题不同值（v1 复用 dream 的端口冲突口径）同时进 top-k 时，
@@ -27,10 +27,10 @@ from .tokenize import fts_query, tokenize
 
 MODES = ("hybrid", "vector", "keyword")
 
-RRF_K = 60
+RRF_K = 30
 
-# 保鲜降权系数（初值，M7 用评估集调，调参记录进 eval-log）
-FRESHNESS_FACTORS = {"fresh": 1.0, "aging": 0.9, "stale": 0.7, "missing": 1.0}
+# 保鲜降权系数（M7 段2 参数扫描选定，全表与依据见 docs/eval-log.md）
+FRESHNESS_FACTORS = {"fresh": 1.0, "aging": 0.9, "stale": 0.85, "missing": 1.0}
 
 # 无依据降级阈值（2026-12-31 用公开评估集 30 题校准一次，依据见 docs/eval-log.md）：
 # 无依据题与支持题分数区间重叠时，以「不误拒 25 道支持题」为上界取阈值

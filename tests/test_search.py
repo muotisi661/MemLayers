@@ -326,11 +326,11 @@ def test_stale_freshness_downranks(tmp_path: Path):
     fresh = next(it for it in res["results"] if it["path"] == "c-fresh.md")
     assert stale["keyword_rank"] == 1 and aging["keyword_rank"] == 2 and fresh["keyword_rank"] == 3
     assert paths == ["c-fresh.md", "b-aging.md", "a-stale.md"]
-    assert (stale["freshness"], stale["freshness_factor"]) == ("stale", 0.7)
+    assert (stale["freshness"], stale["freshness_factor"]) == ("stale", 0.85)
     assert (aging["freshness"], aging["freshness_factor"]) == ("aging", 0.9)
     assert (fresh["freshness"], fresh["freshness_factor"]) == ("fresh", 1.0)
     assert fresh["score"] > aging["score"] > stale["score"]
-    assert FRESHNESS_FACTORS == {"fresh": 1.0, "aging": 0.9, "stale": 0.7, "missing": 1.0}
+    assert FRESHNESS_FACTORS == {"fresh": 1.0, "aging": 0.9, "stale": 0.85, "missing": 1.0}
 
 
 def test_missing_verified_marked_with_neutral_factor(built_sample):
@@ -347,7 +347,11 @@ def test_no_evidence_query_low_confidence(built_sample):
     db, emb = built_sample
     res = search_index(db, "明天苏州天气如何", k=5, mode="hybrid", embedder=emb, today=TODAY)
     assert res["low_confidence"] is True
-    assert res["low_confidence_reason"] in ("no_hits", "top1_below_threshold")
+    assert res["low_confidence_reason"] in (
+        "no_hits",
+        "top1_below_threshold",
+        "coverage_below_threshold",
+    )
     note = res["low_confidence_thresholds"]["note"]
     assert "校准" in note and "eval-log" in note
     assert res["low_confidence_thresholds"] == thresholds()
