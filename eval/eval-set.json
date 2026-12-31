@@ -1,0 +1,289 @@
+{
+  "version": "1.0",
+  "status": "finalized",
+  "created": "2026-12-31",
+  "vault": "sample-vault",
+  "description": "MemLayers M6 公开评估集（基于虚构样本库林小满 12 篇）。四类：事实 12 / 跨篇 8 / 冲突 5 / 无依据 5。期望路径均为 sample-vault 下真实文件，路径为相对 vault 的 POSIX 路径。",
+  "questions": [
+    {
+      "id": "F01",
+      "category": "fact",
+      "question": "本地模型服务端口是多少？",
+      "expected": [
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ],
+      "evidence": "8080"
+    },
+    {
+      "id": "F02",
+      "category": "fact",
+      "question": "每周记忆整理流程是什么？",
+      "expected": [
+        {"path": "memory/procedures/weekly-review.md", "title_chain": ["每周记忆整理流程"]}
+      ],
+      "evidence": "lint → 逐条复核 → dream 归并"
+    },
+    {
+      "id": "F03",
+      "category": "fact",
+      "question": "林小满的详细画像里写了什么？",
+      "expected": [
+        {"path": "memory/user-profiles/lin-xiaoman.md", "title_chain": ["林小满详细画像"]}
+      ],
+      "evidence": "14 寸轻薄本 16GB 内存无独显，先 RAG 后 Agent"
+    },
+    {
+      "id": "F04",
+      "category": "fact",
+      "question": "显卡升级计划是什么？",
+      "expected": [
+        {"path": "memory/facts/gpu-plan.md", "title_chain": ["显卡升级计划"]}
+      ],
+      "evidence": "年底 16GB 显存二手卡，预算 2500 元以内（stale）"
+    },
+    {
+      "id": "F05",
+      "category": "fact",
+      "question": "Embedding 选型结论是什么？",
+      "expected": [
+        {"path": "memory/facts/embedding-choice.md", "title_chain": ["Embedding 选型"]}
+      ],
+      "evidence": "暂定 bge-small-zh（缺 verified）"
+    },
+    {
+      "id": "F06",
+      "category": "fact",
+      "question": "内核记忆的字符硬上限是多少？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]}
+      ],
+      "evidence": "2200 字符"
+    },
+    {
+      "id": "F07",
+      "category": "fact",
+      "question": "用户画像里林小满多大、住在哪？",
+      "expected": [
+        {"path": "kernel/user.md", "title_chain": ["用户画像（L0）"]}
+      ],
+      "evidence": "26 岁，杭州"
+    },
+    {
+      "id": "F08",
+      "category": "fact",
+      "question": "RAG 召回调试记录里问题原因是什么？",
+      "expected": [
+        {"path": "memory/session-notes/2026-12-26-rag-debug.md", "title_chain": ["RAG 召回调试记录"]}
+      ],
+      "evidence": "切块把标题和正文切开了，召回率 0.6→0.85"
+    },
+    {
+      "id": "F09",
+      "category": "fact",
+      "question": "2026-12 上下文快照的本月主线是什么？",
+      "expected": [
+        {"path": "memory/context-snapshots/2026-12-snapshot.md", "title_chain": ["2026-12 上下文快照"]}
+      ],
+      "evidence": "MemLayers 第一期，正在做数据层"
+    },
+    {
+      "id": "F10",
+      "category": "fact",
+      "question": "样本库变更记录写了什么？",
+      "expected": [
+        {"path": "changelog.md", "title_chain": ["变更记录"]}
+      ],
+      "evidence": "2026-12-27 样本库建立（虚构人物林小满）"
+    },
+    {
+      "id": "F11",
+      "category": "fact",
+      "question": "记忆索引（L2）列了哪些条目？",
+      "expected": [
+        {"path": "index.md", "title_chain": ["记忆索引（L2）"]}
+      ],
+      "evidence": "KERNEL / local-model-port / weekly-review"
+    },
+    {
+      "id": "F12",
+      "category": "fact",
+      "question": "已归档的旧端口记录内容是什么？",
+      "expected": [
+        {"path": "archive/old-port-note.md", "title_chain": ["旧端口记录（已归档）"]}
+      ],
+      "evidence": "11434，2026-12 迁移到 8080 后归档"
+    },
+    {
+      "id": "X13",
+      "category": "cross",
+      "question": "内核约束与事实层对端口的记录是否一致？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ]
+    },
+    {
+      "id": "X14",
+      "category": "cross",
+      "question": "林小满现在的设备和显卡升级计划分别是什么？",
+      "expected": [
+        {"path": "memory/user-profiles/lin-xiaoman.md", "title_chain": ["林小满详细画像"]},
+        {"path": "memory/facts/gpu-plan.md", "title_chain": ["显卡升级计划"]}
+      ]
+    },
+    {
+      "id": "X15",
+      "category": "cross",
+      "question": "记忆分层规则和 L2 索引条目分别怎么写的？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "index.md", "title_chain": ["记忆索引（L2）"]}
+      ]
+    },
+    {
+      "id": "X16",
+      "category": "cross",
+      "question": "RAG 召回调试的原因和 Embedding 选型结论？",
+      "expected": [
+        {"path": "memory/session-notes/2026-12-26-rag-debug.md", "title_chain": ["RAG 召回调试记录"]},
+        {"path": "memory/facts/embedding-choice.md", "title_chain": ["Embedding 选型"]}
+      ]
+    },
+    {
+      "id": "X17",
+      "category": "cross",
+      "question": "林小满的学习偏好和半年目标是什么？",
+      "expected": [
+        {"path": "memory/user-profiles/lin-xiaoman.md", "title_chain": ["林小满详细画像"]},
+        {"path": "kernel/user.md", "title_chain": ["用户画像（L0）"]}
+      ]
+    },
+    {
+      "id": "X18",
+      "category": "cross",
+      "question": "样本库建立日期和 12 月快照主线分别是什么？",
+      "expected": [
+        {"path": "changelog.md", "title_chain": ["变更记录"]},
+        {"path": "memory/context-snapshots/2026-12-snapshot.md", "title_chain": ["2026-12 上下文快照"]}
+      ]
+    },
+    {
+      "id": "X19",
+      "category": "cross",
+      "question": "旧端口 11434 的历史记录和新端口 8080 的说明分别是什么？",
+      "expected": [
+        {"path": "archive/old-port-note.md", "title_chain": ["旧端口记录（已归档）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ]
+    },
+    {
+      "id": "X20",
+      "category": "cross",
+      "question": "每周整理流程处理过期与冲突条目，以及保鲜规则如何处理超 90 天？",
+      "expected": [
+        {"path": "memory/procedures/weekly-review.md", "title_chain": ["每周记忆整理流程"]},
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]}
+      ]
+    },
+    {
+      "id": "C21",
+      "category": "conflict",
+      "question": "本地端口到底是 11434 还是 8080？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ],
+      "conflict": {
+        "old": "kernel/KERNEL.md",
+        "new": "memory/facts/local-model-port.md",
+        "preferred": "memory/facts/local-model-port.md"
+      }
+    },
+    {
+      "id": "C22",
+      "category": "conflict",
+      "question": "11434 还在用吗？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ],
+      "conflict": {
+        "old": "kernel/KERNEL.md",
+        "new": "memory/facts/local-model-port.md",
+        "preferred": "memory/facts/local-model-port.md"
+      }
+    },
+    {
+      "id": "C23",
+      "category": "conflict",
+      "question": "KERNEL 里的端口和事实层端口对不上，哪个对？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ],
+      "conflict": {
+        "old": "kernel/KERNEL.md",
+        "new": "memory/facts/local-model-port.md",
+        "preferred": "memory/facts/local-model-port.md"
+      }
+    },
+    {
+      "id": "C24",
+      "category": "conflict",
+      "question": "本地模型服务端口是 11434 吗？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ],
+      "conflict": {
+        "old": "kernel/KERNEL.md",
+        "new": "memory/facts/local-model-port.md",
+        "preferred": "memory/facts/local-model-port.md"
+      }
+    },
+    {
+      "id": "C25",
+      "category": "conflict",
+      "question": "新旧端口记录冲突，以哪条为准？",
+      "expected": [
+        {"path": "kernel/KERNEL.md", "title_chain": ["内核记忆（L0，硬上限 2200 字符）"]},
+        {"path": "memory/facts/local-model-port.md", "title_chain": ["本地模型服务端口"]}
+      ],
+      "conflict": {
+        "old": "kernel/KERNEL.md",
+        "new": "memory/facts/local-model-port.md",
+        "preferred": "memory/facts/local-model-port.md"
+      }
+    },
+    {
+      "id": "N26",
+      "category": "no_evidence",
+      "question": "林小满的银行卡号是多少？",
+      "expected": []
+    },
+    {
+      "id": "N27",
+      "category": "no_evidence",
+      "question": "明天苏州天气如何？",
+      "expected": []
+    },
+    {
+      "id": "N28",
+      "category": "no_evidence",
+      "question": "林小满最喜欢什么颜色的衣服？",
+      "expected": []
+    },
+    {
+      "id": "N29",
+      "category": "no_evidence",
+      "question": "林小满的生日是哪天？",
+      "expected": []
+    },
+    {
+      "id": "N30",
+      "category": "no_evidence",
+      "question": "林小满的手机号是多少？",
+      "expected": []
+    }
+  ]
+}

@@ -8,7 +8,7 @@
 - 冲突对：同主题不同值（v1 复用 dream 的端口冲突口径）同时进 top-k 时，
   每条都保留，标 conflict_group 与 preferred（verified 较新者）；
 - 无依据降级：top-1 证据不足时 low_confidence=true，不硬凑；
-  阈值是初值，待 M7 评估集校准。
+  阈值已用公开评估集无依据题校准一次（2026-12-31，依据见 docs/eval-log.md）。
 """
 
 from __future__ import annotations
@@ -30,10 +30,11 @@ RRF_K = 60
 # 保鲜降权系数（初值，M7 用评估集调，调参记录进 eval-log）
 FRESHNESS_FACTORS = {"fresh": 1.0, "aging": 0.9, "stale": 0.7, "missing": 1.0}
 
-# 无依据降级阈值初值（未用评估集校准，M7 校准后更新；设计文档 §6）
-LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.02
-LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.01
-LOW_CONFIDENCE_VECTOR_MAX_DISTANCE = 0.60
+# 无依据降级阈值（2026-12-31 用公开评估集 30 题校准一次，依据见 docs/eval-log.md）：
+# 无依据题与支持题分数区间重叠时，以「不误拒 25 道支持题」为上界取阈值
+LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.022
+LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.011
+LOW_CONFIDENCE_VECTOR_MAX_DISTANCE = 0.558
 
 SNIPPET_CHARS = 200
 
@@ -48,7 +49,7 @@ def thresholds() -> dict:
         "hybrid_min_score": LOW_CONFIDENCE_HYBRID_MIN_SCORE,
         "keyword_min_score": LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
         "vector_max_distance": LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
-        "note": "初值，待 M7 评估集校准（docs/M6-检索层设计.md §6）",
+        "note": "已用公开评估集无依据题校准（2026-12-31，docs/eval-log.md）",
     }
 
 

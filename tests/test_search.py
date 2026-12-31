@@ -341,7 +341,7 @@ def test_no_evidence_query_low_confidence(built_sample):
     assert res["low_confidence"] is True
     assert res["low_confidence_reason"] in ("no_hits", "top1_below_threshold")
     note = res["low_confidence_thresholds"]["note"]
-    assert "待" in note and "校准" in note
+    assert "校准" in note and "eval-log" in note
     assert res["low_confidence_thresholds"] == thresholds()
 
 

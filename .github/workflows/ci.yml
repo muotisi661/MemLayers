@@ -16,6 +16,6 @@ jobs:
       - name: Install lint and test deps
         run: pip install ruff pytest -r requirements.txt
       - name: Lint
-        run: ruff check backend tests
+        run: ruff check backend tests eval
       - name: Test
         run: pytest -q
