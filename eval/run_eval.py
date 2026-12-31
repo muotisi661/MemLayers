@@ -4,7 +4,9 @@
 - 固定配置：k=5、RRF k=60、保鲜降权 fresh 1.0 / aging 0.9 / stale 0.7 / missing 1.0，基准日写入输出；
 - Recall@5：支持题（事实/跨篇/冲突）期望路径在 top-5 的覆盖率，按期望路径数取平均；
 - 引用正确率：支持题期望条目（路径 + 标题链）全部命中 top-5 的题占比；
-- 无依据拒答率：无依据题 low_confidence=true 的占比；
+- 无依据拒答率：无依据题 low_confidence=true 的占比（M7 段1 起含查询覆盖率判定）；
+- 支持题误拒：支持题 low_confidence=true 的题号（应为空）；
+- 覆盖率分布：查询内容字符覆盖率 query_coverage（top-k 正文）/ library_coverage（全库正文），阈值 COVERAGE_MIN；
 - 冲突处理正确率：冲突题冲突对双命中且 conflict_group 一致、preferred 指向 verified 较新者的占比；
 - p50 延迟：30 题单次 search_index 调用耗时中位数（毫秒，预热 1 次后计时）。
 
@@ -30,7 +32,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from backend.embedding import FastEmbedder  # noqa: E402
 from backend.indexer import rebuild_index  # noqa: E402
-from backend.search import FRESHNESS_FACTORS, MODES, RRF_K, search_index  # noqa: E402
+from backend.search import COVERAGE_MIN, FRESHNESS_FACTORS, MODES, RRF_K, search_index  # noqa: E402
 
 EVAL_SET_PATH = REPO_ROOT / "eval" / "eval-set.json"
 DEFAULT_VAULT = REPO_ROOT / "sample-vault"
@@ -135,6 +137,8 @@ def score_question(question: dict, result: dict) -> dict:
         "conflict_correct": conflict_correct,
         "low_confidence": bool(result.get("low_confidence")),
         "low_confidence_reason": result.get("low_confidence_reason"),
+        "query_coverage": result.get("query_coverage"),
+        "library_coverage": result.get("library_coverage"),
         "top1_score": items[0].get("score") if items else None,
         "top1_vector_distance": items[0].get("vector_distance") if items else None,
     }
@@ -152,6 +156,7 @@ def summarize(rows: list[dict]) -> dict:
     citation_wrong = [r["id"] for r in supported if not r["citation_correct"]]
     no_evidence_fp = [r["id"] for r in no_evidence if not r["low_confidence"]]
     conflict_wrong = [r["id"] for r in conflicts if not r["conflict_correct"]]
+    support_false_reject = [r["id"] for r in supported if r["low_confidence"]]
     return {
         "supported_total": len(supported),
         "recall_at_5": round(sum(recall_values) / len(recall_values), 4) if recall_values else None,
@@ -179,13 +184,27 @@ def summarize(rows: list[dict]) -> dict:
         "citation_wrong_ids": citation_wrong,
         "no_evidence_false_accept_ids": no_evidence_fp,
         "conflict_wrong_ids": conflict_wrong,
+        "support_false_reject_ids": support_false_reject,
     }
 
 
 def calibration_stats(rows: list[dict], mode: str) -> dict:
-    """提取校准用分布：支持题 top-1 最低分 vs 无依据题 top-1 最高分。"""
+    """提取校准用分布：支持题 top-1 最低分 vs 无依据题 top-1 最高分；另附覆盖率分布。"""
     supported = [r for r in rows if r["category"] in SUPPORTED_CATEGORIES]
     no_evidence = [r for r in rows if r["category"] == "no_evidence"]
+
+    def cov_val(r):
+        return r["library_coverage"] if r["library_coverage"] is not None else 0.0
+
+    coverage = {
+        "supported_min": min(cov_val(r) for r in supported),
+        "supported_min_ids": [r["id"] for r in supported if cov_val(r) == min(cov_val(x) for x in supported)],
+        "no_evidence_max": max(cov_val(r) for r in no_evidence),
+        "no_evidence_max_ids": [r["id"] for r in no_evidence if cov_val(r) == max(cov_val(x) for x in no_evidence)],
+        "no_evidence_coverages": {r["id"]: r["library_coverage"] for r in no_evidence},
+        "supported_coverages": {r["id"]: r["library_coverage"] for r in supported},
+        "query_coverages": {r["id"]: r["query_coverage"] for r in rows},
+    }
     if mode in ("hybrid", "keyword"):
         def val(r):
             return r["top1_score"] if r["top1_score"] is not None else float("-inf")
@@ -195,6 +214,7 @@ def calibration_stats(rows: list[dict], mode: str) -> dict:
             "supported_min_ids": [r["id"] for r in supported if val(r) == min(val(x) for x in supported)],
             "no_evidence_max_ids": [r["id"] for r in no_evidence if val(r) == max(val(x) for x in no_evidence)],
             "no_evidence_scores": {r["id"]: r["top1_score"] for r in no_evidence},
+            "coverage": coverage,
         }
     def dist(r):
         return (
@@ -208,6 +228,7 @@ def calibration_stats(rows: list[dict], mode: str) -> dict:
         "supported_max_ids": [r["id"] for r in supported if dist(r) == max(dist(x) for x in supported)],
         "no_evidence_min_ids": [r["id"] for r in no_evidence if dist(r) == min(dist(x) for x in no_evidence)],
         "no_evidence_distances": {r["id"]: r["top1_vector_distance"] for r in no_evidence},
+        "coverage": coverage,
     }
 
 
@@ -260,6 +281,7 @@ def run_eval(
             "k": k,
             "rrf_k": RRF_K,
             "freshness_factors": FRESHNESS_FACTORS,
+            "coverage_min": COVERAGE_MIN,
             "embedding_model": getattr(embedder, "model_name", None),
             "embedding_dim": getattr(embedder, "dim", None),
             "chunk_count": build.chunk_count,
@@ -329,10 +351,16 @@ def main() -> None:
             continue
         print(
             f"[{mode}] 未全命中题号={m['missed_ids']} 引用错={m['citation_wrong_ids']} "
-            f"无依据误放={m['no_evidence_false_accept_ids']} 冲突错={m['conflict_wrong_ids']}"
+            f"无依据误放={m['no_evidence_false_accept_ids']} 支持题误拒={m['support_false_reject_ids']} "
+            f"冲突错={m['conflict_wrong_ids']}"
         )
         if args.calibrate:
             print(f"[{mode}] 校准分布={json.dumps(m['calibration'], ensure_ascii=False)}")
+            cov = m["calibration"]["coverage"]
+            print(
+                f"[{mode}] 覆盖率分布：支持题最低={cov['supported_min']}({cov['supported_min_ids']}) "
+                f"无依据题={cov['no_evidence_coverages']}"
+            )
 
 
 if __name__ == "__main__":

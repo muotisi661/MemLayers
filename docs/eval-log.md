@@ -62,3 +62,47 @@
   - 「端口」hybrid top1 `memory/facts/local-model-port.md`（标题链「本地模型服务端口」，fresh，score 0.032002，dist 0.4218），top2 `memory/session-notes/2026-12-26-rag-debug.md`，top3 `index.md`；keyword top1 同为 `local-model-port.md`；vector top1 为 `2026-12-26-rag-debug.md`，端口条目排第 2。
   - 「每周记忆整理流程」三模式 top1 均为 `memory/procedures/weekly-review.md`（标题链「每周记忆整理流程」，score：keyword 0.016393 / hybrid 0.032787 / vector 0.016393）；top2 `index.md`，top3 `kernel/KERNEL.md`。
   - 「明天苏州天气如何」（无依据）：keyword `count=0`、`low_confidence=true`（no_hits）；hybrid `low_confidence=true`（top1_below_threshold，top1 KERNEL score 0.016393）；vector `low_confidence=true`（top1_distance_above_threshold，top1 KERNEL dist 0.6985）。
+
+## 2026-12-31 M7 段1 无依据拒答改进（查询覆盖率第二道判定）
+
+### 配置变化
+
+| 项 | M6 基线 | M7 段1 |
+|---|---|---|
+| 无依据判定 | 仅 top-1 分数/距离阈值（OR：hybrid <0.022 / keyword <0.011 / vector 距离 >0.558） | 分数/距离阈值 **OR** 查询覆盖率判定（`COVERAGE_MIN=0.65`，任一触发即 `low_confidence`） |
+| 新增响应字段 | — | `query_coverage`（top-k 正文覆盖率）、`library_coverage`（全库正文覆盖率）、`uncovered_chars`；`low_confidence_thresholds.coverage_min` |
+| 新判定原因值 | — | `coverage_below_threshold`（分数阈值已触发时保留原 reason） |
+| 未改动 | — | RRF k=60、保鲜降权系数、评估集题目、sample-vault 原件、k=5、Embedding 模型 |
+
+覆盖率口径（与检索模式无关，三模式同值）：查询按 `backend/tokenize.py` 同口径切 bigram/字母数字串，去掉含虚词疑问词（的/是/了/吗/哪/什么/多少/如何/在/和/与/对…）的 token；**内容字符只在所属 token 命中正文时才算覆盖**；覆盖率 = 覆盖字符数 / 内容字符总数。`query_coverage` 用返回的 top-k chunk 正文算，`library_coverage` 用索引全部 chunk 正文算（top-k 正文是全集子集，故 `query_coverage ≤ library_coverage`）。**两道都低于 0.65 才判 `coverage_below_threshold`**：库内根本没有所问内容才拒答，库内有但排序没召回不算无依据（避免误拒支持题）。
+
+### 覆盖率分布（30 题，三模式数值相同）
+
+| 组 | 题号 → 覆盖率（library_coverage） | 边界 |
+|---|---|---|
+| 无依据题（5） | N27 0.0 / N28 0.3 / N26 0.4286 / N30 0.5 / N29 0.6 | 最高 0.6（N29 生日） |
+| 支持题（25） | X13 0.7143 / C23 0.75 / F03 0.7778 / F12 0.8 / X18 0.8125 / X19 0.8235 / F08 0.8462 / F07 0.875 / F10 0.875 / C25 0.875 / F11 0.8889 / X15 0.9231 / X20 0.9524 / 其余 12 题 1.0 | 最低 0.7143（X13） |
+
+阈值依据：支持题最低 0.7143 与无依据题最高 0.6 之间无重叠，取 **0.65**（两侧都留余量、偏支持题安全侧）：低于 0.65 的 5 题正好是全部 5 道无依据题，25 道支持题无一触发。
+
+为何不能只用 top-k 覆盖率：`query_coverage` 在支持题上会被检索漏召回拉低——F12 三模式均为 0.4、X19 为 0.6471、vector 的 F04 为 0.0、X14 为 0.3571（库内有对应条目，只是没排进 top-5）。单用 top-k 覆盖率取 0.65 会误拒 F12/X19/F04/X14，所以最终口径是「top-k 覆盖率低 **且** 全库覆盖率低」双低才拒答；双低时 `library_coverage` 低已蕴含 `query_coverage` 低，两道同时回显用于区分「库内没有」和「库内有但没召回」。
+
+### 三模式指标（重跑 30 题，基准日 2026-12-31，命令 `python eval/run_eval.py --date 2026-12-31 --calibrate`）
+
+| 模式 | Recall@5 | 全体命中率 | 引用正确率 | 无依据拒答率 | 冲突处理正确率 | p50 延迟(ms) |
+|---|---|---|---|---|---|---|
+| keyword（纯 BM25） | 0.92 | 0.88 | 0.88 | **1.0**（原 0.2） | 1.0 | 2.54 |
+| hybrid | 0.94 | 0.92 | 0.92 | **1.0**（原 0.2） | 1.0 | 8.26 |
+| vector | 0.82 | 0.76 | 0.76 | **1.0**（原 0.4） | 1.0 | 8.3 |
+
+配置快照同基线（评估集 v1.0 / sample-vault 12 文件 / k=5 / RRF k=60 / 保鲜降权 fresh 1.0 aging 0.9 stale 0.7 missing 1.0 / bge-small-zh-v1.5 512 维 / 13 chunk），另加 `coverage_min=0.65`。p50 延迟较 M6 基线（2.21 / 7.59 / 6.85 ms）略升，来自每次查询多一次全库 `SELECT text FROM chunks` 读正文算覆盖率（样本库 13 chunk 量级）。
+
+### 未命中 / 误判题号清单
+
+| 模式 | 未全命中（Recall<1） | 引用错误 | 无依据题误放（未拒答） | 支持题误拒 | 冲突题误判 |
+|---|---|---|---|---|---|
+| keyword | F12, X13, X19 | F12, X13, X19 | 无（N26/N28/N29/N30 新增由 coverage_below_threshold 拒答） | 无 | 无 |
+| hybrid | F12, X19 | F12, X19 | 无（同上） | 无 | 无 |
+| vector | F03, F04, F12, X14, X17, X19 | F03, F04, F12, X14, X17, X19 | 无（N26/N29/N30 新增由 coverage_below_threshold 拒答，N27 仍由距离阈值拒答） | 无 | 无 |
+
+说明：Recall@5 / 全体命中率 / 引用正确率 / 冲突正确率与 M6 基线逐项一致（支持题 0 误拒）；漏召回题号（F12/X19 三模式、vector 的 F03/F04/X14/X17）与覆盖率拒答无关，是本段范围外的排序问题，按设计 §6 归 M7 段2 / M8 承接。覆盖率判定独立于模式，三模式 `query_coverage` / `library_coverage` 数值完全相同。

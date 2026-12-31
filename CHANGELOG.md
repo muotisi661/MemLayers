@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### M7 段1：无依据拒答改进（查询覆盖率第二道判定）
+
+- **`/search` 新增覆盖率判定**：`low_confidence` 在原有 top-1 分数/距离阈值之外，增加查询内容字符覆盖率判定（OR 关系，任一触发即拒答）。查询内容字符在返回 top-k 正文与索引全库正文的覆盖率都低于 `COVERAGE_MIN=0.65` 时判 `coverage_below_threshold`，拦「实体命中（库内人物）但所问属性不在库内（银行卡号/生日/手机号）」的无依据题。
+- **新增响应字段**：`query_coverage`（top-k 正文覆盖率）、`library_coverage`（全库正文覆盖率）、`uncovered_chars`（未覆盖内容字符）；`low_confidence_thresholds` 增加 `coverage_min`。
+- **评估（公开集 30 题，三模式重跑）**：无依据拒答率 keyword 0.2→1.0、hybrid 0.2→1.0、vector 0.4→1.0；Recall@5（0.92/0.94/0.82）、引用正确率（0.88/0.92/0.76）、冲突正确率（1.0）与 M6 基线逐项一致，25 道支持题 0 误拒。分布与阈值依据见 `docs/eval-log.md`。
+- **测试**：新增覆盖率判定用例（实体命中属性缺失判拒、正常支持题不误拒、no_hits 回显、阈值回显），pytest 全过、ruff 干净。
+
 ### M6 段2：检索接口（`/index/rebuild` + `/search`）
 
 - **`POST /index/rebuild`**：对沙盒库切分 + 向量化，返回 chunk 数、耗时、模型名、维度、增量跳过数（另有 `rebuilt_chunks` / `rebuilt_files` / `removed_files` / `changed_paths` / `removed_paths` / `index_bytes` / `full_rebuild`）。增量按文件 sha256 只重算变更/新增篇并清理已删除篇；模型/维度/schema 不一致自动全量重建。

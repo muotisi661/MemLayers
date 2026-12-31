@@ -28,6 +28,9 @@ vault/
 real-vault/
 *.local.md
 
+# 本地跑分产物不进仓
+eval/results/
+
 # 系统与编辑器
 .DS_Store
 .idea/

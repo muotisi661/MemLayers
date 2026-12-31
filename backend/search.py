@@ -9,6 +9,8 @@
   每条都保留，标 conflict_group 与 preferred（verified 较新者）；
 - 无依据降级：top-1 证据不足时 low_confidence=true，不硬凑；
   阈值已用公开评估集无依据题校准一次（2026-12-31，依据见 docs/eval-log.md）。
+- M7 段1 第二道拒答判定：查询内容字符覆盖率（top-k 正文 + 全库正文双低）低于阈值也判
+  low_confidence，拦截「实体命中但所问属性不在库内」的无依据题。
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from .dream import detect_conflict_pairs, pick_old_new
 from .embedding import Embedder
 from .indexer import connect
 from .parser import Layer, MemoryEntry, freshness_of
-from .tokenize import fts_query
+from .tokenize import fts_query, tokenize
 
 MODES = ("hybrid", "vector", "keyword")
 
@@ -36,6 +38,22 @@ LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.022
 LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.011
 LOW_CONFIDENCE_VECTOR_MAX_DISTANCE = 0.558
 
+# M7 段1 查询覆盖率判定（第二道判定，与上面分数阈值是 OR 关系，任一触发即 low_confidence）：
+# 解决「实体命中（林小满）但所问属性不在库内（银行卡号/生日/手机号）」的误放。
+# 口径：查询切 tokenize 口径的 bigram/字母数字串，丢弃含虚词疑问词的 token；
+# 内容字符只有在所属 token 命中正文时才算覆盖；覆盖率 = 覆盖字符数 / 内容字符总数。
+# 两道覆盖率都低才判 low_confidence：
+#   query_coverage   = 内容字符在返回的 top-k chunk 正文里的覆盖率（返回证据是否覆盖查询）；
+#   library_coverage = 内容字符在索引全部 chunk 正文里的覆盖率（所问内容是否在库内）。
+# top-k 正文是库内正文子集，query_coverage 恒 <= library_coverage，所以双低等价于全库覆盖率低；
+# 保留两道分别回显，用于区分「库内根本没有」与「库内有但排序没召回」（后者不拒答，避免误拒支持题）。
+COVERAGE_MIN = 0.65
+
+# 虚词 / 疑问词字符：不参与覆盖率分母，避免「的/是/什么/多少/哪」拉低正常支持题覆盖率
+_COVERAGE_STOP_CHARS = frozenset(
+    "的是了吗呢哪什么多少几怎如何谁啊吧呀哦嘛请问请把被和与及或就都还也很太在有个这那为以于对从到将之其"
+)
+
 SNIPPET_CHARS = 200
 
 # 候选池倍率：两路各取 max(k*5, 50) 条再融合，避免保鲜降权换序后 top-k 缺候选
@@ -44,13 +62,45 @@ CANDIDATE_MIN = 50
 
 
 def thresholds() -> dict:
-    """返回无依据降级阈值初值（接口回显用，明确标注待评估校准）。"""
+    """返回无依据降级阈值（分数阈值 + M7 覆盖率阈值，接口回显用）。"""
     return {
         "hybrid_min_score": LOW_CONFIDENCE_HYBRID_MIN_SCORE,
         "keyword_min_score": LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
         "vector_max_distance": LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
-        "note": "已用公开评估集无依据题校准（2026-12-31，docs/eval-log.md）",
+        "coverage_min": COVERAGE_MIN,
+        "note": "已用公开评估集无依据题校准（2026-12-31，docs/eval-log.md）；"
+        "coverage_min 为 M7 段1 新增查询覆盖率判定阈值（与分数阈值 OR）",
     }
+
+
+def content_tokens(query: str) -> list[str]:
+    """覆盖率查询侧切分：复用 tokenize 口径，去掉含虚词/疑问词字符的 token。"""
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for tok in tokenize(query or ""):
+        if tok in seen or any(ch in _COVERAGE_STOP_CHARS for ch in tok):
+            continue
+        seen.add(tok)
+        tokens.append(tok)
+    return tokens
+
+
+def coverage_ratio(query: str, text: str) -> tuple[float, list[str]]:
+    """查询内容字符覆盖率：字符只在所属 token 命中正文时算覆盖。
+
+    返回 (覆盖率, 未覆盖内容字符列表)；查询无内容 token 时覆盖率记 1.0（不触发拒答）。
+    """
+    tokens = content_tokens(query)
+    chars = list(dict.fromkeys(ch for tok in tokens for ch in tok))
+    if not chars:
+        return 1.0, []
+    blob = (text or "").lower()
+    covered: set[str] = set()
+    for tok in tokens:
+        if tok in blob:
+            covered.update(tok)
+    uncovered = [ch for ch in chars if ch not in covered]
+    return round((len(chars) - len(uncovered)) / len(chars), 4), uncovered
 
 
 def _snippet(text: str, limit: int = SNIPPET_CHARS) -> str:
@@ -188,6 +238,8 @@ def search_index(
 
         candidate_ids = list(dict.fromkeys([*vector_rank, *keyword_rank]))
         if not candidate_ids:
+            library_text = "\n".join(r[0] for r in conn.execute("SELECT text FROM chunks").fetchall())
+            library_coverage, _ = coverage_ratio(query, library_text)
             return {
                 "query": query,
                 "k": k,
@@ -196,6 +248,8 @@ def search_index(
                 "results": [],
                 "low_confidence": True,
                 "low_confidence_reason": "no_hits",
+                "query_coverage": 0.0,
+                "library_coverage": library_coverage,
                 "low_confidence_thresholds": thresholds(),
             }
 
@@ -252,6 +306,12 @@ def search_index(
         items = [t[3] for t in scored[:k]]
 
         _mark_conflicts(conn, items)
+
+        # M7 段1 查询覆盖率：top-k 正文覆盖率（返回证据覆盖面）与全库正文覆盖率（库内是否存在）
+        top_text = "\n".join(str(rows_by_id[it["chunk_id"]][3]) for it in items)
+        library_text = "\n".join(r[0] for r in conn.execute("SELECT text FROM chunks").fetchall())
+        query_coverage, uncovered_chars = coverage_ratio(query, top_text)
+        library_coverage, _ = coverage_ratio(query, library_text)
     finally:
         conn.close()
 
@@ -268,6 +328,10 @@ def search_index(
         low = top_distance is None or top_distance > LOW_CONFIDENCE_VECTOR_MAX_DISTANCE
         reason = "top1_distance_above_threshold" if low else None
 
+    # 第二道判定（OR）：返回证据覆盖不足且库内也没有所问内容 → 判无依据
+    if not low and query_coverage < COVERAGE_MIN and library_coverage < COVERAGE_MIN:
+        low, reason = True, "coverage_below_threshold"
+
     return {
         "query": query,
         "k": k,
@@ -276,5 +340,8 @@ def search_index(
         "results": items,
         "low_confidence": low,
         "low_confidence_reason": reason,
+        "query_coverage": query_coverage,
+        "library_coverage": library_coverage,
+        "uncovered_chars": uncovered_chars,
         "low_confidence_thresholds": thresholds(),
     }

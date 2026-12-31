@@ -183,3 +183,4 @@ def test_summarize_aggregates_and_lists_problem_ids():
     assert s["missed_ids"] == ["F02"]
     assert s["citation_wrong_ids"] == ["F02"]
     assert s["no_evidence_false_accept_ids"] == ["N02"]
+    assert s["support_false_reject_ids"] == []

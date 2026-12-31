@@ -13,7 +13,15 @@ from backend import embedding
 from backend.app import app
 from backend.chunker import file_hash
 from backend.indexer import connect, read_meta, rebuild_index
-from backend.search import FRESHNESS_FACTORS, RRF_K, search_index, thresholds
+from backend.search import (
+    COVERAGE_MIN,
+    FRESHNESS_FACTORS,
+    RRF_K,
+    content_tokens,
+    coverage_ratio,
+    search_index,
+    thresholds,
+)
 from backend.tokenize import tokenize
 
 SAMPLE_VAULT = Path(__file__).resolve().parent.parent / "sample-vault"
@@ -350,6 +358,82 @@ def test_supported_query_not_low_confidence(built_sample):
     res = search_index(db, "端口", k=5, mode="hybrid", embedder=emb, today=TODAY)
     assert res["low_confidence"] is False
     assert res["low_confidence_reason"] is None
+
+
+# ---------- M7 段1：查询覆盖率第二道判定 ----------
+
+
+def test_content_tokens_drops_stopword_bigrams():
+    # 虚词/疑问词 bigram（满的/的银/号是/是多/多少）被丢弃，只留内容 bigram
+    assert content_tokens("林小满的银行卡号是多少？") == ["林小", "小满", "银行", "行卡", "卡号"]
+    assert content_tokens("是什么？") == []
+    # 字母数字串保留
+    assert content_tokens("本地端口 8080 是多少") == ["本地", "地端", "端口", "8080"]
+
+
+def test_coverage_ratio_entity_hit_attribute_missing_is_low():
+    # 实体「林小满」命中，但属性「银行卡号」不在正文 → 覆盖率明显低于阈值
+    cov, uncovered = coverage_ratio("林小满的银行卡号是多少", "林小满详细画像 设备：14 寸轻薄本")
+    assert cov == 0.4286
+    assert uncovered == ["银", "行", "卡", "号"]
+    assert cov < COVERAGE_MIN
+
+
+def test_coverage_ratio_supported_query_is_high():
+    cov, uncovered = coverage_ratio("林小满的详细画像里写了什么", "林小满详细画像 设备 14 寸轻薄本")
+    assert cov >= COVERAGE_MIN
+    assert uncovered == ["里", "写"]
+    # 查询没有内容 token 时不触发拒答
+    assert coverage_ratio("是什么？", "任意正文") == (1.0, [])
+
+
+def test_entity_hit_attribute_missing_low_confidence_all_modes(built_sample):
+    db, emb = built_sample
+    for mode in ("keyword", "hybrid", "vector"):
+        res = search_index(
+            db, "林小满的银行卡号是多少", k=5, mode=mode, embedder=None if mode == "keyword" else emb, today=TODAY
+        )
+        # 实体命中：仍有召回结果；但属性不在库内 → 判拒答
+        assert res["count"] > 0
+        assert res["low_confidence"] is True
+        assert res["library_coverage"] < COVERAGE_MIN
+        assert res["query_coverage"] <= res["library_coverage"]
+        if mode in ("keyword", "hybrid"):
+            assert res["low_confidence_reason"] == "coverage_below_threshold"
+            assert "银" in res["uncovered_chars"]
+
+
+@pytest.mark.parametrize("query", ["林小满的生日是哪天", "林小满的手机号是多少"])
+def test_attribute_absent_queries_refused_by_coverage(built_sample, query: str):
+    db, emb = built_sample
+    for mode in ("keyword", "hybrid", "vector"):
+        res = search_index(db, query, k=5, mode=mode, embedder=None if mode == "keyword" else emb, today=TODAY)
+        assert res["low_confidence"] is True
+        assert res["library_coverage"] < COVERAGE_MIN
+
+
+@pytest.mark.parametrize("query", ["本地模型服务端口是多少", "林小满的详细画像里写了什么"])
+def test_supported_queries_not_falsely_rejected_by_coverage(built_sample, query: str):
+    db, emb = built_sample
+    for mode in ("keyword", "hybrid"):
+        res = search_index(db, query, k=5, mode=mode, embedder=None if mode == "keyword" else emb, today=TODAY)
+        assert res["low_confidence"] is False
+        assert res["low_confidence_reason"] is None
+        assert res["query_coverage"] >= COVERAGE_MIN
+        assert res["library_coverage"] >= COVERAGE_MIN
+
+
+def test_search_reports_coverage_fields_and_threshold(built_sample):
+    db, emb = built_sample
+    res = search_index(db, "端口", k=5, mode="hybrid", embedder=emb, today=TODAY)
+    assert "query_coverage" in res and "library_coverage" in res
+    assert res["low_confidence_thresholds"]["coverage_min"] == COVERAGE_MIN
+    assert thresholds()["coverage_min"] == COVERAGE_MIN
+    # no_hits 分支同样回显覆盖率字段
+    empty = search_index(db, "明天苏州天气如何", k=5, mode="keyword", today=TODAY)
+    assert empty["low_confidence_reason"] == "no_hits"
+    assert empty["query_coverage"] == 0.0
+    assert empty["library_coverage"] < COVERAGE_MIN
 
 
 # ---------- API：/index/rebuild 与 /search ----------

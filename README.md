@@ -159,7 +159,7 @@ curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=vector"
 curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=keyword"
 ```
 
-检索口径：RRF 融合 `k=60`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.7` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 阈值是初值（hybrid top-1 < `0.02`、keyword top-1 < `0.01`、vector top-1 距离 > `0.60`），待 M7 评估集校准，接口响应 `low_confidence_thresholds` 会回显当前初值与待校准说明。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
+检索口径：RRF 融合 `k=60`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.7` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 有两道判定（OR，任一触发即拒答）：① top-1 分数/距离阈值（hybrid top-1 < `0.022`、keyword top-1 < `0.011`、vector top-1 距离 > `0.558`，2026-12-31 评估集校准）；② 查询覆盖率（内容字符覆盖率在返回 top-k 正文与全库正文均 < `0.65`，拦「实体命中但所问属性不在库内」的无依据题）。响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与 `low_confidence_thresholds`，依据见 `docs/eval-log.md`。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
 
 ## 安全说明
 
