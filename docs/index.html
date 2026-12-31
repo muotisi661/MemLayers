@@ -385,6 +385,24 @@
   .list-panel .small { margin: 14px 0 0; font-size: 12px; color: var(--muted); }
   .code-hint { margin: 10px 0 0; font-size: 11.5px; color: var(--faint); }
 
+  /* 第二期功能网格与评估表 */
+  .features {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 24px;
+  }
+  .feature-card { padding: 18px 18px 20px; }
+  .feature-card h3 { margin: 0 0 6px; font-size: 14.5px; font-weight: 500; }
+  .feature-card p { margin: 0; font-size: 12.5px; color: var(--muted); }
+  .feature-card .mono { font-family: var(--mono); font-size: 11px; color: var(--emerald); letter-spacing: .02em; }
+  .eval-table { width: 100%; margin-top: 22px; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .eval-table th, .eval-table td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--hair); }
+  .eval-table th { font-weight: 500; color: var(--muted); font-size: 12px; }
+  .eval-table td strong { color: var(--emerald); font-weight: 500; }
+  .eval-note { margin: 10px 0 0; font-size: 12px; color: var(--faint); }
+  .table-scroll { overflow-x: auto; }
+
   /* 页脚 */
   footer { margin-top: clamp(56px, 8vw, 96px); padding: 26px 0 40px; border-top: 1px solid var(--hair); }
   .foot {
@@ -403,6 +421,7 @@
 
   @media (max-width: 900px) {
     .layers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .demo, .demo.rev { grid-template-columns: minmax(0, 1fr); }
     .demo.rev .demo-copy { order: 0; }
     .demo.rev .demo-shot { order: 0; }
@@ -410,6 +429,9 @@
   }
   @media (max-width: 640px) {
     .nav-links { display: none; }
+    .features { grid-template-columns: minmax(0, 1fr); }
+    .eval-table { font-size: 12px; }
+    .eval-table th, .eval-table td { padding: 8px 8px; }
     .nav-cta { margin-left: auto; }
     .wrap { padding: 0 16px; }
     .nav-shell { padding: 0 10px; top: 8px; margin-top: 8px; }
@@ -444,6 +466,7 @@
     </a>
     <div class="nav-links">
       <a href="#layers">四层记忆</a>
+      <a href="#rag">RAG 问答</a>
       <a href="#demos">演示</a>
       <a href="#quickstart">快速开始</a>
     </div>
@@ -454,7 +477,7 @@
 <main id="main">
   <!-- hero -->
   <section class="hero wrap" id="top">
-    <p class="eyebrow">Local-first · 分层记忆治理 · MIT</p>
+    <p class="eyebrow">Local-first · 第二期 v0.2.0 · 分层记忆治理 · MIT</p>
     <h1>把记忆当成资产来治理</h1>
     <p class="lede">
       大多数 AI 助手的「记忆」只是一段不断变长的聊天记录。MemLayers 把它拆成四层：分层存放、带保鲜期、过期重新验证、冲突时改写原句——由本地模型驱动，数据不出本机。
@@ -467,7 +490,8 @@
       <a class="btn-ghost" href="https://github.com/muotisi661/MemLayers#readme">读 README</a>
     </div>
     <ul class="proof" aria-label="项目事实">
-      <li><span class="pdot" aria-hidden="true"></span><strong>74</strong>&nbsp;项测试全绿</li>
+      <li><span class="pdot" aria-hidden="true"></span><strong>166</strong>&nbsp;项测试全绿</li>
+      <li><span class="pdot" aria-hidden="true"></span>hybrid Recall@5&nbsp;<strong>0.94</strong></li>
       <li><span class="pdot" aria-hidden="true"></span>本地模型运行，离线可开</li>
       <li><span class="pdot" aria-hidden="true"></span><strong>MIT</strong>&nbsp;开源</li>
     </ul>
@@ -530,11 +554,65 @@
     </div>
   </section>
 
+  <!-- 第二期 RAG 问答 -->
+  <section class="block wrap" id="rag">
+    <div class="sec-head">
+      <p class="sec-kicker">Phase 2 · Local RAG</p>
+      <h2>第二期：本地 RAG 问答，带评估集</h2>
+      <p>在四层记忆之上加一层可评估的检索与问答：切分索引、混合检索、保鲜降权、冲突标注、无依据拒答，全部离线可跑。</p>
+    </div>
+    <div class="features">
+      <article class="glass feature-card">
+        <p class="mono">POST /index/rebuild</p>
+        <h3>切分与增量索引</h3>
+        <p>按标题前缀切 chunk，单文件 SQLite 索引（fastembed ONNX CPU + sqlite-vec），按文件 sha256 只重算变更篇。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">GET /search?mode=hybrid</p>
+        <h3>混合检索 + 保鲜降权</h3>
+        <p>BM25 与向量两路 RRF k=30 融合；fresh 1.0 / aging 0.9 / stale 0.85 / missing 1.0，过期条目降权。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">conflict_group · preferred</p>
+        <h3>冲突标注</h3>
+        <p>冲突对双命中时两条都保留，标出 preferred（verified 较新者）与被取代条目，不悄悄丢旧记录。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">low_confidence</p>
+        <h3>无依据拒答</h3>
+        <p>top-1 分数/距离阈值 OR 查询覆盖率（top-k 与全库均 &lt; 0.65），库内没有就明确说不知道。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">POST /ask</p>
+        <h3>问答接口与 LLM 抽象</h3>
+        <p>OpenAI 兼容 <code>MEMLAYERS_LLM_*</code> 环境变量；未配置或调用失败时摘录式降级，回答强制带引用编号。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">frontend · 记忆问答</p>
+        <h3>前端问答区</h3>
+        <p>三题示例、mode 徽标、冲突提示、可点引用出处与「重建索引」按钮，沿用液态玻璃样式与 401 鉴权弹窗。</p>
+      </article>
+    </div>
+    <div class="table-scroll glass" style="padding:16px 18px 14px;margin-top:18px">
+      <table class="eval-table" aria-label="第二期评估结果（评估集 v1.0，30 题，基准日 2026-12-31）">
+        <thead>
+          <tr><th>模式</th><th>Recall@5</th><th>引用正确率</th><th>冲突处理正确率</th><th>无依据拒答率</th><th>p50 延迟(ms)</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>hybrid</td><td><strong>0.94</strong></td><td>0.92</td><td><strong>1.0</strong></td><td><strong>1.0</strong></td><td>7.78</td></tr>
+          <tr><td>keyword</td><td>0.92</td><td>0.88</td><td>1.0</td><td>1.0</td><td>2.34</td></tr>
+          <tr><td>vector</td><td>0.92</td><td>0.88</td><td>1.0</td><td>1.0</td><td>7.11</td></tr>
+        </tbody>
+      </table>
+      <p class="eval-note">评估集 v1.0（30 题）/ RRF k=30 / stale 0.85 / coverage_min 0.65 / bge-small-zh-v1.5 512 维 / 13 chunk；25 道支持题 0 误拒，全表见 <code>docs/eval-log.md</code>。</p>
+    </div>
+  </section>
+
   <!-- 演示 -->
   <section class="block wrap" id="demos">
     <div class="sec-head">
       <p class="sec-kicker">See It Work</p>
-      <h2>三段真实界面，看治理怎么跑</h2>
+      <h2>四段真实界面，看治理怎么跑</h2>
       <p>截图均取自本机 <code>127.0.0.1:8000</code> 的真实页面，演示数据为虚构样本（12 条），不含真实个人信息。</p>
     </div>
 
@@ -585,6 +663,22 @@
         <img src="assets/dream-diff.png" width="1280" height="821" alt="dream 归并 diff 界面：端口 11434 改为 8080 的旧句红删线、新句绿与 verified 更新说明" loading="lazy">
       </figure>
     </div>
+
+    <div class="demo rev">
+      <div class="demo-copy">
+        <p class="kicker">04 · POST /ask</p>
+        <h3>记忆问答</h3>
+        <p>输入问题走 hybrid 检索，回答带引用编号。命中冲突对时明确指出并以 <code>preferred</code> 为准；库内没有依据时拒答，不自由发挥。</p>
+        <ul>
+          <li>mode 徽标区分 <code>llm</code> 生成与 <code>extractive</code> 摘录式降级</li>
+          <li>引用出处可点路径展开条目详情，含 layer / 保鲜 / verified</li>
+          <li>stale 来源标注「可能过期」，low_confidence 给出「不知道」态</li>
+        </ul>
+      </div>
+      <figure class="glass shot demo-shot">
+        <img src="assets/ask.png" width="1280" height="1000" alt="记忆问答界面：mode 徽标、冲突提示与引用出处列表" loading="lazy">
+      </figure>
+    </div>
   </section>
 
   <!-- 快速开始 -->
@@ -608,8 +702,17 @@ python -m venv .venv
 source .venv/bin/activate     <span class="c"># Linux / macOS</span>
 pip install -r requirements.txt
 
-<span class="c"># 3. 一条命令启动（默认 127.0.0.1:8000）</span>
-<span class="p">python -m backend.app</span></code></pre>
+<span class="c"># 3. （可选）接入 OpenAI 兼容本地模型；不设则 /ask 走摘录式降级</span>
+export MEMLAYERS_LLM_BASE_URL="http://127.0.0.1:8080/v1"
+export MEMLAYERS_LLM_MODEL="&lt;model-name&gt;"
+
+<span class="c"># 4. 一条命令启动（默认 127.0.0.1:8000）</span>
+<span class="p">python -m backend.app</span>
+
+<span class="c"># 5. 另开终端建索引并提问</span>
+curl -X POST http://127.0.0.1:8000/index/rebuild
+curl -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json" \
+  -d '{"q": "本地端口到底是 11434 还是 8080？", "k": 5}'</code></pre>
       </div>
       <div class="glass list-panel">
         <h3>已装 uv？可以更短</h3>
@@ -621,8 +724,9 @@ cd MemLayers
           <li>打开 <code>http://127.0.0.1:8000</code> 看可视化前端</li>
           <li>打开 <code>http://127.0.0.1:8000/docs</code> 看 OpenAPI</li>
           <li>访问 <code>GET /health</code> 做连通性探针</li>
+          <li>先调 <code>POST /index/rebuild</code> 建检索索引，再用页面底部「记忆问答」或 <code>POST /ask</code> 提问</li>
         </ol>
-        <p class="small">监听地址可用 <code>MEMLAYERS_HOST</code> / <code>MEMLAYERS_PORT</code> 覆盖；<code>pytest -q</code> 跑 74 项测试。</p>
+        <p class="small">监听地址可用 <code>MEMLAYERS_HOST</code> / <code>MEMLAYERS_PORT</code> 覆盖；问答 LLM 用 <code>MEMLAYERS_LLM_BASE_URL</code> / <code>MEMLAYERS_LLM_MODEL</code> / <code>MEMLAYERS_LLM_API_KEY</code> / <code>MEMLAYERS_LLM_TIMEOUT</code> 配置；<code>pytest -q</code> 跑 166 项测试。</p>
       </div>
     </div>
   </section>
@@ -630,7 +734,7 @@ cd MemLayers
 
 <footer>
   <div class="wrap foot">
-    <span>MemLayers · 带分层记忆治理的个人 AI Agent · MIT License</span>
+    <span>MemLayers v0.2.0 · 带分层记忆治理的个人 AI Agent · MIT License</span>
     <div class="foot-links">
       <a href="https://github.com/muotisi661/MemLayers">GitHub 仓库</a>
       <a href="https://github.com/muotisi661/agent-memory-kit">配套 agent-memory-kit</a>

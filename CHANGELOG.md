@@ -2,7 +2,42 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## 未发布
+## v0.2.0 — 第二期 · 本地 RAG 问答（2027-01-01）
+
+第二期把记忆层接上检索与问答：在沙盒 vault 上做切分与向量索引，提供混合检索（BM25 + 向量 RRF 融合）与保鲜感知降权、冲突标注、无依据拒答，并落地 `/ask` 问答接口与前端问答区，全部离线可跑。
+
+### 新增
+
+- **切分与索引**（`backend/chunker.py`、`backend/indexer.py`）：按标题前缀切 chunk，单文件 SQLite 索引（fastembed ONNX CPU bge-small-zh-v1.5 512 维 + sqlite-vec），`POST /index/rebuild` 按文件 sha256 增量重建，模型/维度/schema 不一致自动全量重建。
+- **混合检索**（`backend/search.py`）：`GET /search?q=&k=&mode=hybrid|vector|keyword`；RRF k=30 融合，保鲜降权 fresh 1.0 / aging 0.9 / stale 0.85 / missing 1.0（缺 verified 标注）；冲突对双命中标 `conflict_group` 与 `preferred`。
+- **无依据拒答**：top-1 分数/距离阈值（hybrid 0.054 / keyword 0.027 / vector 距离 0.558）**OR** 查询覆盖率（top-k 与全库正文覆盖率均 < 0.65），响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与阈值。
+- **`POST /ask` 问答**（`backend/answer.py`）：内部走 hybrid 检索；LLM 接入走 `MEMLAYERS_LLM_BASE_URL` / `MEMLAYERS_LLM_MODEL` / `MEMLAYERS_LLM_API_KEY` / `MEMLAYERS_LLM_TIMEOUT` 环境变量（OpenAI 兼容 `/v1/chat/completions`），未配置或调用失败时摘录式降级；冲突必须指出并以 preferred 为准，`low_confidence` 确定性拒答，`stale` 来源标注可能过期。
+- **前端问答区**（`frontend/index.html`）：三题示例、mode 徽标与降级原因、冲突提示、引用出处列表（可点路径展开条目）、「重建索引」按钮，沿用液态玻璃样式与 401 鉴权弹窗。
+- **评估集与日志**（`eval/eval-set.json` v1.0，30 题；`eval/run_eval.py`、`eval/sweep_m7.py`、`docs/eval-log.md`）：支持题 25 + 无依据题 5，三模式跑分与参数扫描全表可复现。
+- **测试**：166 个 pytest 用例（切分索引、检索、阈值校准、覆盖率拒答、`/ask`、前端问答区），CI 跑 ruff + pytest。
+
+### 评估结果（评估集 v1.0，30 题，基准日 2026-12-31）
+
+配置：RRF k=30 / stale 0.85 / coverage_min 0.65 / bge-small-zh-v1.5 512 维 / 13 chunk。命令 `python eval/run_eval.py --date 2026-12-31 --json eval/results/m8-precal-rescaled.json`，全表见 `docs/eval-log.md`。
+
+| 模式 | Recall@5 | 引用正确率 | 冲突处理正确率 | 无依据拒答率 | p50 延迟(ms) |
+|---|---|---|---|---|---|
+| hybrid | 0.94 | 0.92 | 1.0 | 1.0 | 7.78 |
+| keyword | 0.92 | 0.88 | 1.0 | 1.0 | 2.34 |
+| vector | 0.92 | 0.88 | 1.0 | 1.0 | 7.11 |
+
+25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19）。
+
+### 已知限制（backlog）
+
+- **F12/X19 漏召回属预期语义**：`archive/old-port-note.md` 在 keyword/vector 两路均排第 1，但 `verified` 超 90 天判 stale 乘 0.85 后低于两路第 2 的新鲜条目；取消降权（stale=1.0）会让冲突正确率掉到 0.8，故按过期降权设计保留为已知未命中，不算 bug。
+- **dream 冲突检测 v1 只认端口**：自动检测冲突对目前仅识别端口取值冲突，未覆盖时间、名称、路径等其他类型。
+- **`dream/apply` 无并发锁**：同一沙盒并发 apply 无互斥保护，适合单人本地演示。
+- **摘录式降级不生成回答**：未配置 `MEMLAYERS_LLM_*` 或 LLM 调用失败时只返回 top-k 片段与出处。
+- **`httpx` 弃用警告待迁移**：测试仍报 Starlette TestClient 的 `httpx` 弃用警告，仅告警不影响用例。
+- **第三期（内容摄入流水线）尚未开始**。
+
+### 开发过程明细（M6–M8）
 
 ### M8 段2：前端问答区 + 第二期使用说明（收官段）
 

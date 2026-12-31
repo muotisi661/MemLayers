@@ -121,7 +121,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="MemLayers API",
-    version="0.5.0",
+    version="0.2.0",
     description=(
         "分层记忆治理后端：四层概览、条目列表/详情、时间轴保鲜、投喂判定、"
         "dream 归并预览/应用与沙盒副本、M6 混合检索（/index/rebuild 与 /search）"

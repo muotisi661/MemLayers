@@ -4,7 +4,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-[项目主页](https://muotisi661.github.io/MemLayers/) · [Release v0.1.0](https://github.com/muotisi661/MemLayers/releases/tag/v0.1.0) · [更新日志](CHANGELOG.md)
+[项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md)
 
 大多数 AI 助手的「记忆」只是一段不断变长的聊天记录。MemLayers 把记忆当成需要治理的资产：
 分层存放、带保鲜期、过期要重新验证、冲突时改写原句而不是叠补丁。
@@ -23,7 +23,7 @@ A personal AI agent system with layered memory governance — local-model driven
 ## 路线图
 
 - **第一期 · 记忆层可视化**（已完成）：四层流转、保鲜衰减时间轴、dream 归并 diff、投喂判定交互 —— M4 可视化前端已收口（静态托管 + 四层玻璃板 + 时间轴筛选 + 投喂闭环 + dream 演示）
-- **第二期 · 本地 RAG 问答**：混合检索 + 本地模型回答 + 强制引用溯源，带自建评估集
+- **第二期 · 本地 RAG 问答**（已完成）：切分索引 + 混合检索（RRF k=30）+ 保鲜降权 + 冲突标注 + 覆盖率拒答 + `/ask` 问答与前端问答区 + 自建评估集（hybrid Recall@5 0.94 / 冲突 1.0 / 拒答 1.0）
 - **第三期 · 内容摄入流水线**：视频转录/网页文章自动提炼入库，去重与冲突检测
 
 ## 与 agent-memory-kit 的关系
@@ -162,7 +162,7 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `GET /sandbox` | 沙盒状态 |
 | `POST /sandbox/reset` | 清空沙盒并从源重新复制 |
 | `POST /index/rebuild` | M6 检索索引增量重建（按文件 hash 只重算变更篇；返回 chunk 数、耗时、模型名、维度、跳过数） |
-| `GET /search?q=&k=&mode=` | M6 三模式检索（`hybrid`/`vector`/`keyword`；RRF k=60、保鲜降权、冲突标注、`low_confidence`） |
+| `GET /search?q=&k=&mode=` | M6 三模式检索（`hybrid`/`vector`/`keyword`；RRF k=30、stale 0.85、冲突标注、`low_confidence`） |
 | `POST /ask` | M8 问答后端（内部走 hybrid 检索；返回 `answer`/`citations`/`conflict`/`low_confidence`/`mode`；LLM 未配置或失败时摘录式降级） |
 
 ### M6 混合检索 curl 实测
