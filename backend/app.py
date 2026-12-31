@@ -20,16 +20,20 @@ import sys
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
+from . import embedding
 from .dream import build_plan, plan_to_dict, snippet_after
+from .indexer import index_path, rebuild_index
 from .parser import Layer, MemoryEntry, parse_vault
 from .rules import KERNEL_PATH, Decision, classify
 from .sandbox import SandboxError, ensure_sandbox, reset_sandbox, source_dir
+from .search import search_index
 
 # L0 子项字符硬上限，与 vendor/amk.py 的 DEFAULT_LIMIT、DEFAULT_USER_LIMIT 口径一致
 L0_KERNEL_LIMIT = 2200  # kernel/KERNEL.md
@@ -44,7 +48,16 @@ _DEFAULT_VAULT = _REPO_ROOT / "sample-vault"
 # ---------- 访问控制：可选 Bearer token + 非 loopback 启动闸门 ----------
 
 # 受保护的 API 路由前缀；静态页面（/ 与静态资源）与 /health 豁免
-_PROTECTED_PREFIXES = ("/layers", "/memories", "/freshness", "/feed", "/dream", "/sandbox")
+_PROTECTED_PREFIXES = (
+    "/layers",
+    "/memories",
+    "/freshness",
+    "/feed",
+    "/dream",
+    "/sandbox",
+    "/index",
+    "/search",
+)
 
 # 启动闸门提示：暴露到非 loopback 接口却未设 token
 _GATE_ERROR = (
@@ -106,10 +119,11 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="MemLayers API",
-    version="0.4.0",
+    version="0.5.0",
     description=(
         "分层记忆治理后端：四层概览、条目列表/详情、时间轴保鲜、投喂判定、"
-        "dream 归并预览/应用与沙盒副本（只读接口统一读沙盒，写接口只写沙盒，reset 后即样本原件）"
+        "dream 归并预览/应用与沙盒副本、M6 混合检索（/index/rebuild 与 /search）"
+        "（只读接口统一读沙盒，写接口只写沙盒，reset 后即样本原件）"
     ),
     lifespan=lifespan,
 )
@@ -526,6 +540,46 @@ def post_dream_apply(req: DreamRequest | None = None) -> dict:
         else "未发现可应用的冲突改写"
     )
     return preview
+
+
+@app.post("/index/rebuild")
+def post_index_rebuild() -> dict:
+    """对沙盒库切分 + 向量化：返回 chunk 数、耗时、模型名、维度、增量跳过数。
+
+    写只落沙盒索引文件（默认 .sandbox/index.sqlite，已被 .gitignore 覆盖）；
+    按文件 hash 增量，只重算变更篇；模型/维度变化自动全量重建。
+    """
+    vault = get_vault_dir()
+    try:
+        result = rebuild_index(
+            vault,
+            db_path=index_path(),
+            embedder=embedding.make_embedder(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return result.as_dict()
+
+
+@app.get("/search")
+def get_search(
+    q: str = Query(..., min_length=1, description="查询文本"),
+    k: int = Query(default=5, ge=1, le=50, description="返回条数"),
+    mode: Literal["hybrid", "vector", "keyword"] = Query(
+        default="hybrid", description="检索模式：hybrid（RRF 融合 + 保鲜降权）/ vector / keyword"
+    ),
+) -> dict:
+    """三模式检索：返回 chunk 列表（路径、标题链、片段、layer、verified、两路名次、融合分、冲突标注）。"""
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="查询文本不能为空")
+    db = index_path()
+    if not db.is_file():
+        raise HTTPException(status_code=400, detail="索引尚未建立，请先 POST /index/rebuild")
+    embedder = None if mode == "keyword" else embedding.make_embedder()
+    try:
+        return search_index(db, q, k=k, mode=mode, embedder=embedder)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/health")

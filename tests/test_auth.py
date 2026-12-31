@@ -31,6 +31,7 @@ PROTECTED_POSTS = (
     ("/dream/preview", {}),
     ("/dream/apply", {}),
     ("/sandbox/reset", None),
+    ("/index/rebuild", None),
 )
 
 
@@ -71,6 +72,13 @@ def test_token_set_rejects_missing_header_post(monkeypatch):
         kwargs = {} if body is None else {"json": body}
         r = client.post(url, **kwargs)
         assert r.status_code == 401, url
+
+
+def test_token_set_rejects_missing_header_m6_search(monkeypatch):
+    monkeypatch.setenv("MEMLAYERS_TOKEN", FAKE_TOKEN)
+    r = client.get("/search", params={"q": "端口", "mode": "keyword"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
 
 
 # ---------- 设 token 后：对头 200 ----------

@@ -1,4 +1,4 @@
-"""M6 段1 索引建库：单文件 SQLite，向量路 sqlite-vec + 关键词路 FTS5。
+"""M6 索引建库：单文件 SQLite，向量路 sqlite-vec + 关键词路 FTS5。
 
 口径（M6 设计文档 §3）：
 - 向量路 vec0 虚拟表（维度随 embedder，默认 512），关键词路 FTS5 unicode61 +
@@ -6,7 +6,9 @@
 - 两路同库同事务写入；
 - 索引文件默认落沙盒目录同级（.sandbox/index.sqlite，已被 .gitignore 覆盖），
   可用 MEMLAYERS_INDEX_PATH 覆盖；
-- 元数据表记录 embedding 模型名与维度。
+- 元数据表记录 embedding 模型名与维度；
+- 增量更新按文件 sha256 只重算变更/新增篇，已移除篇的 chunk 一并删除；
+  模型/维度/schema 不一致或索引损坏时自动全量重建。
 """
 
 from __future__ import annotations
@@ -14,18 +16,22 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .chunker import CHUNK_MAX_CHARS, CHUNK_OVERLAP, Chunk, chunk_entry, file_hash
 from .embedding import Embedder, FastEmbedder
-from .parser import parse_vault
+from .parser import MemoryEntry, parse_vault
 from .sandbox import sandbox_dir
 from .tokenize import fts_text
 
 SCHEMA_VERSION = "1"
+
+# 建库/增量重建串行化：同一进程内并发 rebuild 不交叉写同一个索引文件
+_REBUILD_LOCK = threading.Lock()
 
 
 def index_path() -> Path:
@@ -84,7 +90,7 @@ def _create_schema(conn: sqlite3.Connection, dim: int) -> None:
 
 @dataclass
 class BuildResult:
-    """一次建库的真实产出统计。"""
+    """一次全量建库的真实产出统计。"""
 
     db_path: Path
     chunk_count: int
@@ -95,6 +101,75 @@ class BuildResult:
     embedding_dim: int
 
 
+@dataclass
+class RebuildResult:
+    """一次（增量或全量）重建的真实产出统计。"""
+
+    db_path: Path
+    chunk_count: int  # 重建后索引内 chunk 总数
+    file_count: int  # 当前 vault 条目（文件）总数
+    rebuilt_chunks: int  # 本次重新切分 + 向量化的 chunk 数
+    rebuilt_files: int  # 本次重算的文件数
+    skipped_files: int  # 按文件 hash 命中、增量跳过的文件数
+    removed_files: int  # 已从 vault 删除并从索引清掉的文件数
+    elapsed_s: float
+    index_bytes: int
+    embedding_model: str
+    embedding_dim: int
+    full_rebuild: bool
+    changed_paths: list[str] = field(default_factory=list)
+    removed_paths: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        """接口返回体（不暴露本地绝对路径）。"""
+        return {
+            "chunk_count": self.chunk_count,
+            "file_count": self.file_count,
+            "rebuilt_chunks": self.rebuilt_chunks,
+            "rebuilt_files": self.rebuilt_files,
+            "skipped_files": self.skipped_files,
+            "removed_files": self.removed_files,
+            "elapsed_s": round(self.elapsed_s, 3),
+            "elapsed_ms": round(self.elapsed_s * 1000, 1),
+            "index_bytes": self.index_bytes,
+            "embedding_model": self.embedding_model,
+            "embedding_dim": self.embedding_dim,
+            "full_rebuild": self.full_rebuild,
+            "changed_paths": list(self.changed_paths),
+            "removed_paths": list(self.removed_paths),
+        }
+
+
+def _insert_chunks(conn: sqlite3.Connection, chunks: list[Chunk], vectors: list[list[float]]) -> None:
+    """把 chunk 正文同时写入 chunks / chunks_fts / vec_chunks（调用方负责事务）。"""
+    import sqlite_vec
+
+    for chunk, vec in zip(chunks, vectors):
+        cur = conn.execute(
+            "INSERT INTO chunks(path, title_chain, text, layer, verified, tags, file_hash, ordinal)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                chunk.path,
+                json.dumps(chunk.title_chain, ensure_ascii=False),
+                chunk.text,
+                chunk.layer,
+                chunk.verified,
+                json.dumps(chunk.tags, ensure_ascii=False),
+                chunk.file_hash,
+                chunk.ordinal,
+            ),
+        )
+        chunk_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
+            (chunk_id, fts_text(chunk.text)),
+        )
+        conn.execute(
+            "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
+            (chunk_id, sqlite_vec.serialize_float32(vec)),
+        )
+
+
 def build_index(
     vault_root: Path,
     db_path: Path | None = None,
@@ -102,8 +177,6 @@ def build_index(
     today: date | None = None,
 ) -> BuildResult:
     """全量切分给 vault 建索引：单文件 SQLite，chunks/FTS/vec 同一事务写入。"""
-    import sqlite_vec
-
     root = Path(vault_root)
     db = Path(db_path) if db_path is not None else index_path()
     embedder = embedder or FastEmbedder()
@@ -141,30 +214,7 @@ def build_index(
                 "INSERT INTO files(path, file_hash, chunk_count, indexed_at) VALUES (?, ?, ?, ?)",
                 (path, digest, count, now),
             )
-        for chunk, vec in zip(chunks, vectors):
-            cur = conn.execute(
-                "INSERT INTO chunks(path, title_chain, text, layer, verified, tags, file_hash, ordinal)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    chunk.path,
-                    json.dumps(chunk.title_chain, ensure_ascii=False),
-                    chunk.text,
-                    chunk.layer,
-                    chunk.verified,
-                    json.dumps(chunk.tags, ensure_ascii=False),
-                    chunk.file_hash,
-                    chunk.ordinal,
-                ),
-            )
-            chunk_id = cur.lastrowid
-            conn.execute(
-                "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)",
-                (chunk_id, fts_text(chunk.text)),
-            )
-            conn.execute(
-                "INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)",
-                (chunk_id, sqlite_vec.serialize_float32(vec)),
-            )
+        _insert_chunks(conn, chunks, vectors)
         meta = {
             "schema_version": SCHEMA_VERSION,
             "embedding_model": embedder.model_name,
@@ -191,6 +241,158 @@ def build_index(
         index_bytes=db.stat().st_size,
         embedding_model=embedder.model_name,
         embedding_dim=embedder.dim,
+    )
+
+
+def _index_compatible(db: Path, embedder: Embedder) -> bool:
+    """已有索引能否增量复用：schema 版本、embedding 模型名、维度三者都一致且可读。"""
+    if not db.is_file():
+        return False
+    try:
+        conn = connect(db)
+        try:
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            conn.execute("SELECT id FROM chunks LIMIT 1").fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return False
+    return (
+        meta.get("schema_version") == SCHEMA_VERSION
+        and meta.get("embedding_model") == embedder.model_name
+        and meta.get("embedding_dim") == str(embedder.dim)
+    )
+
+
+def rebuild_index(
+    vault_root: Path,
+    db_path: Path | None = None,
+    embedder: Embedder | None = None,
+    today: date | None = None,
+) -> RebuildResult:
+    """增量建索引（串行化）：按文件 sha256 只重算变更/新增篇；不可复用索引时全量重建。"""
+    with _REBUILD_LOCK:
+        return _rebuild_locked(vault_root, db_path, embedder, today)
+
+
+def _rebuild_locked(
+    vault_root: Path,
+    db_path: Path | None,
+    embedder: Embedder | None,
+    today: date | None,
+) -> RebuildResult:
+    root = Path(vault_root)
+    db = Path(db_path) if db_path is not None else index_path()
+    embedder = embedder or FastEmbedder()
+    today = today or date.today()
+    t0 = time.perf_counter()
+
+    # 索引不存在 / 模型或维度变了 / 损坏：走全量重建（build_index 会删旧库）
+    if not _index_compatible(db, embedder):
+        build = build_index(root, db_path=db, embedder=embedder, today=today)
+        return RebuildResult(
+            db_path=db,
+            chunk_count=build.chunk_count,
+            file_count=build.file_count,
+            rebuilt_chunks=build.chunk_count,
+            rebuilt_files=build.file_count,
+            skipped_files=0,
+            removed_files=0,
+            elapsed_s=time.perf_counter() - t0,
+            index_bytes=build.index_bytes,
+            embedding_model=embedder.model_name,
+            embedding_dim=embedder.dim,
+            full_rebuild=True,
+        )
+
+    entries = parse_vault(root, today=today)
+    current: dict[str, tuple[MemoryEntry, str]] = {}
+    for entry in entries:
+        try:
+            digest = file_hash(root / entry.path)
+        except OSError:
+            digest = ""
+        current[entry.path] = (entry, digest)
+
+    conn = connect(db)
+    try:
+        stored = dict(conn.execute("SELECT path, file_hash FROM files").fetchall())
+        removed_paths = sorted(p for p in stored if p not in current)
+        changed_paths = sorted(p for p, (_, digest) in current.items() if stored.get(p) != digest)
+        skipped_files = len(current) - len(changed_paths)
+
+        if not changed_paths and not removed_paths:
+            total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            return RebuildResult(
+                db_path=db,
+                chunk_count=total_chunks,
+                file_count=len(current),
+                rebuilt_chunks=0,
+                rebuilt_files=0,
+                skipped_files=skipped_files,
+                removed_files=0,
+                elapsed_s=time.perf_counter() - t0,
+                index_bytes=db.stat().st_size,
+                embedding_model=embedder.model_name,
+                embedding_dim=embedder.dim,
+                full_rebuild=False,
+            )
+
+        # 只对变更/新增篇切分 + 向量化；未变更篇不重算 embedding
+        new_chunks: list[Chunk] = []
+        per_file: dict[str, int] = {}
+        for path in changed_paths:
+            entry, digest = current[path]
+            entry_chunks = chunk_entry(entry, digest)
+            new_chunks.extend(entry_chunks)
+            per_file[path] = len(entry_chunks)
+
+        vectors = embedder.embed([c.text for c in new_chunks]) if new_chunks else []
+        if len(vectors) != len(new_chunks):
+            raise ValueError(f"向量条数不符：{len(vectors)} != {len(new_chunks)}")
+
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for path in changed_paths + removed_paths:
+                old_ids = [
+                    r[0] for r in conn.execute("SELECT id FROM chunks WHERE path = ?", (path,)).fetchall()
+                ]
+                for cid in old_ids:
+                    conn.execute("DELETE FROM chunks_fts WHERE rowid = ?", (cid,))
+                    conn.execute("DELETE FROM vec_chunks WHERE rowid = ?", (cid,))
+                conn.execute("DELETE FROM chunks WHERE path = ?", (path,))
+                conn.execute("DELETE FROM files WHERE path = ?", (path,))
+            for path in changed_paths:
+                conn.execute(
+                    "INSERT INTO files(path, file_hash, chunk_count, indexed_at) VALUES (?, ?, ?, ?)",
+                    (path, current[path][1], per_file[path], now),
+                )
+            _insert_chunks(conn, new_chunks, vectors)
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'built_at'", (now,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+    finally:
+        conn.close()
+
+    return RebuildResult(
+        db_path=db,
+        chunk_count=total_chunks,
+        file_count=len(current),
+        rebuilt_chunks=len(new_chunks),
+        rebuilt_files=len(changed_paths),
+        skipped_files=skipped_files,
+        removed_files=len(removed_paths),
+        elapsed_s=time.perf_counter() - t0,
+        index_bytes=db.stat().st_size,
+        embedding_model=embedder.model_name,
+        embedding_dim=embedder.dim,
+        full_rebuild=False,
+        changed_paths=list(changed_paths),
+        removed_paths=list(removed_paths),
     )
 
 

@@ -144,12 +144,28 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `POST /dream/apply` | 应用归并到沙盒副本（返回回执） |
 | `GET /sandbox` | 沙盒状态 |
 | `POST /sandbox/reset` | 清空沙盒并从源重新复制 |
+| `POST /index/rebuild` | M6 检索索引增量重建（按文件 hash 只重算变更篇；返回 chunk 数、耗时、模型名、维度、跳过数） |
+| `GET /search?q=&k=&mode=` | M6 三模式检索（`hybrid`/`vector`/`keyword`；RRF k=60、保鲜降权、冲突标注、`low_confidence`） |
+
+### M6 混合检索 curl 实测
+
+```bash
+# 1）重建沙盒索引（首次全量；之后同一 vault 再调只重算变更篇）
+curl -X POST http://127.0.0.1:8000/index/rebuild
+
+# 2）三模式检索（k 默认 5，mode 默认 hybrid）
+curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=hybrid"
+curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=vector"
+curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=keyword"
+```
+
+检索口径：RRF 融合 `k=60`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.7` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 阈值是初值（hybrid top-1 < `0.02`、keyword top-1 < `0.01`、vector top-1 距离 > `0.60`），待 M7 评估集校准，接口响应 `low_confidence_thresholds` 会回显当前初值与待校准说明。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
 
 ## 安全说明
 
 - **默认仅本机可用**：服务默认只监听 `127.0.0.1`，不设 token 时所有接口对回环地址开放，适合本地个人使用与演示。
 - **暴露到网络必须设 token**：把 `MEMLAYERS_HOST` 设为非 loopback 地址（如 `0.0.0.0` 或局域网 IP）前，必须设置 `MEMLAYERS_TOKEN`；否则 `python -m backend.app` 会直接打印错误并拒绝启动（退出码 2）。
-- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`）要求请求头 `Authorization: Bearer <token>`，缺失或错误返回 `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
+- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`、`/index/*`、`/search`）要求请求头 `Authorization: Bearer *** `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
 
   ```bash
   export MEMLAYERS_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"

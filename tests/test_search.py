@@ -1,0 +1,408 @@
+"""M6 段2 接口测试：/index/rebuild 增量 + /search 三模式 + 融合/保鲜/冲突/降级。"""
+
+import hashlib
+import math
+import shutil
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import embedding
+from backend.app import app
+from backend.chunker import file_hash
+from backend.indexer import connect, read_meta, rebuild_index
+from backend.search import FRESHNESS_FACTORS, RRF_K, search_index, thresholds
+from backend.tokenize import tokenize
+
+SAMPLE_VAULT = Path(__file__).resolve().parent.parent / "sample-vault"
+TODAY = date(2026, 12, 31)
+client = TestClient(app)
+
+
+class HashEmbedder:
+    """确定性 512 维词袋假 embedding：共享 token 越多余弦越近；记录每次 embed 的文本。"""
+
+    model_name = "fake/hash-bge-512"
+    dim = 512
+
+    def __init__(self, model_name: str | None = None, dim: int | None = None) -> None:
+        if model_name:
+            self.model_name = model_name
+        if dim:
+            self.dim = dim
+        self.calls: list[list[str]] = []
+
+    def embed(self, texts):
+        items = list(texts)
+        self.calls.append(items)
+        out = []
+        for text in items:
+            vec = [0.0] * self.dim
+            for tok in tokenize(text):
+                idx = int(hashlib.md5(tok.encode("utf-8")).hexdigest()[:8], 16) % self.dim
+                vec[idx] += 1.0
+            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+            out.append([v / norm for v in vec])
+        return out
+
+
+def _copy_vault(tmp_path: Path) -> Path:
+    target = tmp_path / "vault"
+    shutil.copytree(SAMPLE_VAULT, target)
+    return target
+
+
+@pytest.fixture
+def built_sample(tmp_path):
+    db = tmp_path / "index.sqlite"
+    emb = HashEmbedder()
+    rebuild_index(SAMPLE_VAULT, db_path=db, embedder=emb, today=TODAY)
+    return db, emb
+
+
+# ---------- rebuild：返回字段 + 增量 ----------
+
+
+def test_rebuild_full_returns_fields(tmp_path: Path):
+    vault = _copy_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    res = rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    data = res.as_dict()
+    for key in (
+        "chunk_count",
+        "file_count",
+        "rebuilt_chunks",
+        "rebuilt_files",
+        "skipped_files",
+        "removed_files",
+        "elapsed_s",
+        "elapsed_ms",
+        "index_bytes",
+        "embedding_model",
+        "embedding_dim",
+        "full_rebuild",
+        "changed_paths",
+        "removed_paths",
+    ):
+        assert key in data, key
+    assert data["full_rebuild"] is True
+    assert data["file_count"] == 12
+    assert data["chunk_count"] == data["rebuilt_chunks"] > 0
+    assert data["skipped_files"] == 0
+    assert data["embedding_model"] == "fake/hash-bge-512"
+    assert data["embedding_dim"] == 512
+    assert data["elapsed_s"] >= 0
+    assert data["index_bytes"] == db.stat().st_size > 0
+    assert "db_path" not in data  # 不向接口暴露本机路径
+
+
+def test_rebuild_incremental_skips_unchanged(tmp_path: Path):
+    vault = _copy_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    first = rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    emb = HashEmbedder()
+    res = rebuild_index(vault, db_path=db, embedder=emb, today=TODAY)
+    data = res.as_dict()
+    assert data["full_rebuild"] is False
+    assert data["rebuilt_chunks"] == 0
+    assert data["rebuilt_files"] == 0
+    assert data["skipped_files"] == 12
+    assert data["chunk_count"] == first.chunk_count
+    assert emb.calls == []  # 一篇没变，完全不重算向量
+
+
+def test_rebuild_incremental_only_recomputes_changed_file(tmp_path: Path):
+    vault = _copy_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    first = rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    conn = connect(db)
+    try:
+        kernel_ids_before = [
+            r[0] for r in conn.execute("SELECT id FROM chunks WHERE path = 'kernel/KERNEL.md'").fetchall()
+        ]
+    finally:
+        conn.close()
+
+    target = vault / "memory/facts/local-model-port.md"
+    target.write_text(
+        target.read_text(encoding="utf-8") + "\n补充：端口变更记录见 changelog。\n",
+        encoding="utf-8",
+    )
+
+    emb = HashEmbedder()
+    res = rebuild_index(vault, db_path=db, embedder=emb, today=TODAY)
+    data = res.as_dict()
+    assert data["full_rebuild"] is False
+    assert data["changed_paths"] == ["memory/facts/local-model-port.md"]
+    assert data["rebuilt_files"] == 1
+    assert data["skipped_files"] == 11
+    assert data["removed_files"] == 0
+    # 只嵌入了一篇的 chunk，且确实是那一篇
+    assert len(emb.calls) == 1
+    embedded_texts = emb.calls[0]
+    assert data["rebuilt_chunks"] == len(embedded_texts) >= 1
+    assert any("端口变更记录" in t for t in embedded_texts)
+    assert all("显卡升级计划" not in t and "蓝绿" not in t for t in embedded_texts)
+    # 其他篇的 chunk id 原样保留，未重建
+    conn = connect(db)
+    try:
+        kernel_ids_after = [
+            r[0] for r in conn.execute("SELECT id FROM chunks WHERE path = 'kernel/KERNEL.md'").fetchall()
+        ]
+        port_texts = [
+            r[0]
+            for r in conn.execute(
+                "SELECT text FROM chunks WHERE path = 'memory/facts/local-model-port.md'"
+            ).fetchall()
+        ]
+        stored_hash = conn.execute(
+            "SELECT file_hash FROM files WHERE path = 'memory/facts/local-model-port.md'"
+        ).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        fts_count = conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
+        vec_count = conn.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0]
+    finally:
+        conn.close()
+    assert kernel_ids_after == kernel_ids_before
+    assert any("端口变更记录" in t for t in port_texts)
+    assert stored_hash == file_hash(target)
+    assert total == fts_count == vec_count
+    assert total >= first.chunk_count
+
+
+def test_rebuild_removes_deleted_file(tmp_path: Path):
+    vault = _copy_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    gone = vault / "memory/facts/gpu-plan.md"
+    gone.unlink()
+    emb = HashEmbedder()
+    res = rebuild_index(vault, db_path=db, embedder=emb, today=TODAY)
+    data = res.as_dict()
+    assert data["removed_files"] == 1
+    assert data["removed_paths"] == ["memory/facts/gpu-plan.md"]
+    assert data["rebuilt_chunks"] == 0
+    assert emb.calls == []
+    conn = connect(db)
+    try:
+        left = conn.execute(
+            "SELECT COUNT(*) FROM chunks WHERE path = 'memory/facts/gpu-plan.md'"
+        ).fetchone()[0]
+        files_left = conn.execute(
+            "SELECT COUNT(*) FROM files WHERE path = 'memory/facts/gpu-plan.md'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert left == 0 and files_left == 0
+
+
+def test_rebuild_model_change_forces_full_rebuild(tmp_path: Path):
+    vault = _copy_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    emb = HashEmbedder(model_name="fake/other-bge-512")
+    res = rebuild_index(vault, db_path=db, embedder=emb, today=TODAY)
+    data = res.as_dict()
+    assert data["full_rebuild"] is True
+    assert data["skipped_files"] == 0
+    assert data["embedding_model"] == "fake/other-bge-512"
+    assert read_meta(db)["embedding_model"] == "fake/other-bge-512"
+
+
+# ---------- search：三模式 ----------
+
+
+def test_search_three_modes(built_sample):
+    db, emb = built_sample
+    kw = search_index(db, "端口", k=5, mode="keyword", today=TODAY)
+    vec = search_index(db, "端口", k=5, mode="vector", embedder=emb, today=TODAY)
+    hyb = search_index(db, "端口", k=5, mode="hybrid", embedder=emb, today=TODAY)
+    fields = (
+        "path",
+        "title_chain",
+        "snippet",
+        "layer",
+        "verified",
+        "verified_missing",
+        "freshness",
+        "freshness_factor",
+        "vector_rank",
+        "keyword_rank",
+        "vector_distance",
+        "rrf_score",
+        "score",
+        "conflict_group",
+        "preferred",
+        "conflict_with",
+    )
+    for res in (kw, vec, hyb):
+        assert res["count"] == len(res["results"]) > 0
+        assert isinstance(res["low_confidence"], bool)
+        for field in fields:
+            assert field in res["results"][0], field
+    assert all(it["keyword_rank"] is not None and it["vector_rank"] is None for it in kw["results"])
+    assert all(it["vector_rank"] is not None and it["keyword_rank"] is None for it in vec["results"])
+    top = hyb["results"][0]
+    assert top["vector_rank"] is not None and top["keyword_rank"] is not None
+    expected_rrf = sum(1 / (RRF_K + rank) for rank in (top["vector_rank"], top["keyword_rank"]))
+    assert top["rrf_score"] == pytest.approx(expected_rrf, abs=1e-6)
+    assert top["score"] == pytest.approx(top["rrf_score"] * top["freshness_factor"], abs=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["keyword", "hybrid", "vector"])
+def test_two_char_chinese_query_hits_port_entry(built_sample, mode: str):
+    db, emb = built_sample
+    res = search_index(db, "端口", k=5, mode=mode, embedder=emb, today=TODAY)
+    paths = [it["path"] for it in res["results"]]
+    assert "memory/facts/local-model-port.md" in paths
+    hit = next(it for it in res["results"] if it["path"] == "memory/facts/local-model-port.md")
+    assert "8080" in hit["snippet"]
+    assert hit["layer"] == "L1"
+    assert hit["title_chain"] == ["本地模型服务端口"]
+
+
+def test_conflict_pair_double_hit_preferred_is_8080(built_sample):
+    db, emb = built_sample
+    res = search_index(db, "本地模型服务端口", k=10, mode="hybrid", embedder=emb, today=TODAY)
+    paths = [it["path"] for it in res["results"]]
+    assert "kernel/KERNEL.md" in paths
+    assert "memory/facts/local-model-port.md" in paths
+    kernel = next(it for it in res["results"] if it["path"] == "kernel/KERNEL.md")
+    port = next(it for it in res["results"] if it["path"] == "memory/facts/local-model-port.md")
+    # 不删任何一条：冲突双方都在结果里
+    assert len([p for p in paths if p in ("kernel/KERNEL.md", "memory/facts/local-model-port.md")]) >= 2
+    assert port["conflict_group"] is not None
+    assert port["conflict_group"] == kernel["conflict_group"]
+    assert port["preferred"] is True  # verified 较新（2026-12-25）的 8080 条目
+    assert kernel["preferred"] is False
+    assert port["conflict_with"] == "kernel/KERNEL.md"
+    assert kernel["conflict_with"] == "memory/facts/local-model-port.md"
+    assert "8080" in port["snippet"]
+
+
+def test_conflict_not_marked_when_only_one_side_in_topk(built_sample):
+    db, emb = built_sample
+    res = search_index(db, "显卡升级计划", k=1, mode="keyword", today=TODAY)
+    assert res["results"][0]["path"] == "memory/facts/gpu-plan.md"
+    assert res["results"][0]["conflict_group"] is None
+
+
+def _make_freshness_vault(tmp_path: Path) -> Path:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    body = "部署脚本统一使用蓝绿切换方案。\n"
+    dates = {
+        "a-stale.md": (TODAY - timedelta(days=120)).isoformat(),
+        "b-aging.md": (TODAY - timedelta(days=60)).isoformat(),
+        "c-fresh.md": (TODAY - timedelta(days=5)).isoformat(),
+    }
+    for name, verified in dates.items():
+        (vault / name).write_text(
+            f"---\ntags: [fact]\nverified: {verified}\n---\n\n# 部署备忘\n\n{body}",
+            encoding="utf-8",
+        )
+    return vault
+
+
+def test_stale_freshness_downranks(tmp_path: Path):
+    vault = _make_freshness_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    res = search_index(db, "蓝绿切换方案", k=5, mode="keyword", today=TODAY)
+    paths = [it["path"] for it in res["results"]]
+    # 原始 BM25 同分按 rowid 排序为 stale→aging→fresh；保鲜降权后反转为 fresh→aging→stale
+    stale = next(it for it in res["results"] if it["path"] == "a-stale.md")
+    aging = next(it for it in res["results"] if it["path"] == "b-aging.md")
+    fresh = next(it for it in res["results"] if it["path"] == "c-fresh.md")
+    assert stale["keyword_rank"] == 1 and aging["keyword_rank"] == 2 and fresh["keyword_rank"] == 3
+    assert paths == ["c-fresh.md", "b-aging.md", "a-stale.md"]
+    assert (stale["freshness"], stale["freshness_factor"]) == ("stale", 0.7)
+    assert (aging["freshness"], aging["freshness_factor"]) == ("aging", 0.9)
+    assert (fresh["freshness"], fresh["freshness_factor"]) == ("fresh", 1.0)
+    assert fresh["score"] > aging["score"] > stale["score"]
+    assert FRESHNESS_FACTORS == {"fresh": 1.0, "aging": 0.9, "stale": 0.7, "missing": 1.0}
+
+
+def test_missing_verified_marked_with_neutral_factor(built_sample):
+    db, emb = built_sample
+    res = search_index(db, "Embedding 选型", k=5, mode="keyword", today=TODAY)
+    hit = next(it for it in res["results"] if it["path"] == "memory/facts/embedding-choice.md")
+    assert hit["verified"] is None
+    assert hit["verified_missing"] is True
+    assert hit["freshness"] == "missing"
+    assert hit["freshness_factor"] == 1.0
+
+
+def test_no_evidence_query_low_confidence(built_sample):
+    db, emb = built_sample
+    res = search_index(db, "明天苏州天气如何", k=5, mode="hybrid", embedder=emb, today=TODAY)
+    assert res["low_confidence"] is True
+    assert res["low_confidence_reason"] in ("no_hits", "top1_below_threshold")
+    note = res["low_confidence_thresholds"]["note"]
+    assert "待" in note and "校准" in note
+    assert res["low_confidence_thresholds"] == thresholds()
+
+
+def test_supported_query_not_low_confidence(built_sample):
+    db, emb = built_sample
+    res = search_index(db, "端口", k=5, mode="hybrid", embedder=emb, today=TODAY)
+    assert res["low_confidence"] is False
+    assert res["low_confidence_reason"] is None
+
+
+# ---------- API：/index/rebuild 与 /search ----------
+
+
+def test_api_search_without_index_returns_400(monkeypatch):
+    monkeypatch.setattr(embedding, "make_embedder", lambda: HashEmbedder())
+    r = client.get("/search", params={"q": "端口", "mode": "keyword"})
+    assert r.status_code == 400
+    assert "索引尚未建立" in r.json()["detail"]
+
+
+def test_api_rebuild_and_search(monkeypatch):
+    monkeypatch.setattr(embedding, "make_embedder", lambda: HashEmbedder())
+    r = client.post("/index/rebuild")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["file_count"] == 12
+    assert body["chunk_count"] > 0
+    assert body["embedding_model"] == "fake/hash-bge-512"
+    assert body["embedding_dim"] == 512
+    assert "elapsed_s" in body and "skipped_files" in body
+
+    # 第二次 rebuild：全部跳过，不重算向量
+    emb2 = HashEmbedder()
+    monkeypatch.setattr(embedding, "make_embedder", lambda: emb2)
+    r2 = client.post("/index/rebuild")
+    assert r2.status_code == 200
+    assert r2.json()["rebuilt_chunks"] == 0
+    assert r2.json()["skipped_files"] == 12
+    assert emb2.calls == []
+
+    for mode in ("hybrid", "vector", "keyword"):
+        s = client.get("/search", params={"q": "端口", "k": 5, "mode": mode})
+        assert s.status_code == 200, s.text
+        data = s.json()
+        assert data["mode"] == mode
+        assert data["count"] > 0
+        assert any(it["path"] == "memory/facts/local-model-port.md" for it in data["results"])
+
+    bad_mode = client.get("/search", params={"q": "端口", "mode": "bad"})
+    assert bad_mode.status_code == 422
+    blank = client.get("/search", params={"q": "   ", "mode": "keyword"})
+    assert blank.status_code == 400
+
+
+def test_new_m6_endpoints_require_token_when_set(monkeypatch):
+    monkeypatch.setattr(embedding, "make_embedder", lambda: HashEmbedder())
+    monkeypatch.setenv("MEMLAYERS_TOKEN", "test-fake-token-not-a-real-secret")
+    headers = {"Authorization": "Bearer test-fake-token-not-a-real-secret"}
+    assert client.get("/search", params={"q": "端口", "mode": "keyword"}).status_code == 401
+    assert client.post("/index/rebuild").status_code == 401
+    assert client.post("/index/rebuild", headers=headers).status_code == 200
+    ok = client.get("/search", params={"q": "端口", "mode": "hybrid"}, headers=headers)
+    assert ok.status_code == 200
+    assert ok.json()["count"] > 0

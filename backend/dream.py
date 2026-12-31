@@ -220,6 +220,17 @@ def _conflict_entries(
     return pairs, warnings, "auto"
 
 
+def detect_conflict_pairs(entries: list[MemoryEntry]) -> list[tuple[MemoryEntry, MemoryEntry]]:
+    """自动检测 L0/L1 同主题端口冲突对（与 /dream/preview 自动口径一致），只读不写盘。"""
+    pairs, _, _ = _conflict_entries(entries, None)
+    return pairs
+
+
+def pick_old_new(a: MemoryEntry, b: MemoryEntry) -> tuple[MemoryEntry, MemoryEntry]:
+    """冲突对判新旧：verified 较新者为新；相同/缺失时按传入顺序（a 旧 b 新）。"""
+    return _pick_old_new(a, b)
+
+
 def build_plan(vault: Path, ids: list[str] | None = None) -> DreamPlan:
     """读 vault 生成归并预览（不写盘）。ids 为空则自动检测冲突对。"""
     entries = parse_vault(vault)

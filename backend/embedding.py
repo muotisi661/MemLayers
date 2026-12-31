@@ -48,3 +48,14 @@ class FastEmbedder:
                 raise ValueError(f"向量维度不符：{self.model_name} 期望 {self.dim}，实际 {len(row)}")
             vectors.append(row)
         return vectors
+
+
+_DEFAULT_EMBEDDER: Embedder | None = None
+
+
+def make_embedder() -> Embedder:
+    """默认 embedder（进程内单例，避免每次请求重载 ONNX 模型）；测试可覆盖本函数。"""
+    global _DEFAULT_EMBEDDER
+    if _DEFAULT_EMBEDDER is None:
+        _DEFAULT_EMBEDDER = FastEmbedder()
+    return _DEFAULT_EMBEDDER

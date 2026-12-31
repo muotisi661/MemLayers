@@ -1,0 +1,279 @@
+"""M6 段2 检索：三模式（hybrid/vector/keyword）融合、保鲜降权、冲突标注、无依据降级。
+
+口径（M6 设计文档 §4-§6）：
+- 融合：Reciprocal Rank Fusion，k=60，只用两路名次不用原始分；
+- 保鲜降权：最终分 = RRF 分 × 系数，fresh 1.0 / aging 0.9 / stale 0.7 /
+  missing 1.0 且标注缺 verified；freshness 按请求日现算，不落盘；
+- layer 不参与排序，只随结果返回；
+- 冲突对：同主题不同值（v1 复用 dream 的端口冲突口径）同时进 top-k 时，
+  每条都保留，标 conflict_group 与 preferred（verified 较新者）；
+- 无依据降级：top-1 证据不足时 low_confidence=true，不硬凑；
+  阈值是初值，待 M7 评估集校准。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+from pathlib import Path
+
+from .dream import detect_conflict_pairs, pick_old_new
+from .embedding import Embedder
+from .indexer import connect
+from .parser import Layer, MemoryEntry, freshness_of
+from .tokenize import fts_query
+
+MODES = ("hybrid", "vector", "keyword")
+
+RRF_K = 60
+
+# 保鲜降权系数（初值，M7 用评估集调，调参记录进 eval-log）
+FRESHNESS_FACTORS = {"fresh": 1.0, "aging": 0.9, "stale": 0.7, "missing": 1.0}
+
+# 无依据降级阈值初值（未用评估集校准，M7 校准后更新；设计文档 §6）
+LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.02
+LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.01
+LOW_CONFIDENCE_VECTOR_MAX_DISTANCE = 0.60
+
+SNIPPET_CHARS = 200
+
+# 候选池倍率：两路各取 max(k*5, 50) 条再融合，避免保鲜降权换序后 top-k 缺候选
+CANDIDATE_FACTOR = 5
+CANDIDATE_MIN = 50
+
+
+def thresholds() -> dict:
+    """返回无依据降级阈值初值（接口回显用，明确标注待评估校准）。"""
+    return {
+        "hybrid_min_score": LOW_CONFIDENCE_HYBRID_MIN_SCORE,
+        "keyword_min_score": LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
+        "vector_max_distance": LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
+        "note": "初值，待 M7 评估集校准（docs/M6-检索层设计.md §6）",
+    }
+
+
+def _snippet(text: str, limit: int = SNIPPET_CHARS) -> str:
+    """片段：空白折叠后截断到 limit 字符。"""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def _fts_candidates(conn, query: str, limit: int) -> dict[int, int]:
+    """关键词路：bigram 切分后 FTS5 MATCH，按 BM25 排序返回 {rowid: 名次}（1-based）。"""
+    expr = fts_query(query)
+    if not expr:
+        return {}
+    rows = conn.execute(
+        "SELECT rowid, bm25(chunks_fts) AS s FROM chunks_fts"
+        " WHERE chunks_fts MATCH ? ORDER BY s, rowid LIMIT ?",
+        (expr, limit),
+    ).fetchall()
+    return {int(rowid): rank for rank, (rowid, _) in enumerate(rows, start=1)}
+
+
+def _vector_candidates(conn, embedder: Embedder, query: str, limit: int) -> tuple[dict[int, int], dict[int, float]]:
+    """向量路：查询向量 kNN，按 cosine 距离升序返回 {rowid: 名次} 与 {rowid: 距离}。"""
+    import sqlite_vec
+
+    q_vec = embedder.embed([query])[0]
+    blob = sqlite_vec.serialize_float32(q_vec)
+    rows = conn.execute(
+        "SELECT rowid, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ?",
+        (blob, limit),
+    ).fetchall()
+    ordered = sorted(rows, key=lambda r: (r[1], r[0]))
+    ranks = {int(rowid): rank for rank, (rowid, _) in enumerate(ordered, start=1)}
+    distances = {int(rowid): float(dist) for rowid, dist in ordered}
+    return ranks, distances
+
+
+def _mark_conflicts(conn, items: list[dict]) -> None:
+    """冲突对标注：仅当冲突双方都出现在本次结果里才标注，不删任何一条。
+
+    冲突检测 v1 复用 dream 自动口径（L0/L1 同主题单端口不同值），
+    数据来源是索引里同路径的全部 chunk 拼回正文，保证与索引状态一致。
+    """
+    present_paths = {it["path"] for it in items}
+    if len(present_paths) < 2:
+        return
+    rows = conn.execute(
+        "SELECT path, text, layer, verified, tags, title_chain FROM chunks ORDER BY path, ordinal"
+    ).fetchall()
+    grouped: dict[str, dict] = {}
+    for path, text, layer, verified, tags, title_chain in rows:
+        g = grouped.setdefault(
+            path,
+            {"texts": [], "layer": layer, "verified": verified, "tags": tags, "titles": title_chain},
+        )
+        g["texts"].append(text)
+
+    entries: list[MemoryEntry] = []
+    for path, g in grouped.items():
+        try:
+            layer = Layer(g["layer"])
+            verified = date.fromisoformat(g["verified"]) if g["verified"] else None
+            tags = json.loads(g["tags"])
+            titles = json.loads(g["titles"])
+        except (ValueError, TypeError):
+            continue
+        entries.append(
+            MemoryEntry(
+                id=path,
+                layer=layer,
+                path=path,
+                title=titles[-1] if titles else path,
+                tags=tags,
+                verified=verified,
+                content="\n".join(g["texts"]),
+            )
+        )
+
+    for a, b in detect_conflict_pairs(entries):
+        if a.id not in present_paths or b.id not in present_paths:
+            continue
+        old, new = pick_old_new(a, b)
+        group = f"port:{old.id}->{new.id}"
+        for it in items:
+            if it["path"] == old.id:
+                it["conflict_group"] = group
+                it["preferred"] = False
+                it["conflict_with"] = new.id
+            elif it["path"] == new.id:
+                it["conflict_group"] = group
+                it["preferred"] = True
+                it["conflict_with"] = old.id
+
+
+def search_index(
+    db_path: Path,
+    query: str,
+    k: int = 5,
+    mode: str = "hybrid",
+    embedder: Embedder | None = None,
+    today: date | None = None,
+) -> dict:
+    """按模式检索沙盒索引，返回 chunk 列表与 low_confidence。"""
+    if mode not in MODES:
+        raise ValueError(f"不支持的检索模式：{mode}（可选 {'/'.join(MODES)}）")
+    db = Path(db_path)
+    if not db.is_file():
+        raise FileNotFoundError("索引尚未建立")
+    today = today or date.today()
+
+    conn = connect(db)
+    try:
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        if mode in ("vector", "hybrid"):
+            if embedder is None:
+                raise ValueError(f"{mode} 模式需要 embedding 模型")
+            if (
+                meta.get("embedding_model") != embedder.model_name
+                or meta.get("embedding_dim") != str(embedder.dim)
+            ):
+                raise ValueError(
+                    "索引与当前 embedding 模型不一致（索引 "
+                    f"{meta.get('embedding_model')}/{meta.get('embedding_dim')}，当前 "
+                    f"{embedder.model_name}/{embedder.dim}），请先 POST /index/rebuild"
+                )
+
+        pool = max(k * CANDIDATE_FACTOR, CANDIDATE_MIN)
+        keyword_rank: dict[int, int] = {}
+        vector_rank: dict[int, int] = {}
+        vector_distance: dict[int, float] = {}
+        if mode in ("hybrid", "keyword"):
+            keyword_rank = _fts_candidates(conn, query, pool)
+        if mode in ("hybrid", "vector"):
+            vector_rank, vector_distance = _vector_candidates(conn, embedder, query, pool)
+
+        candidate_ids = list(dict.fromkeys([*vector_rank, *keyword_rank]))
+        if not candidate_ids:
+            return {
+                "query": query,
+                "k": k,
+                "mode": mode,
+                "count": 0,
+                "results": [],
+                "low_confidence": True,
+                "low_confidence_reason": "no_hits",
+                "low_confidence_thresholds": thresholds(),
+            }
+
+        placeholders = ",".join("?" * len(candidate_ids))
+        rows = conn.execute(
+            "SELECT id, path, title_chain, text, layer, verified, tags, ordinal"
+            f" FROM chunks WHERE id IN ({placeholders})",
+            candidate_ids,
+        ).fetchall()
+        rows_by_id = {int(r[0]): r for r in rows}
+
+        scored: list[tuple[float, float, int, dict]] = []
+        for cid in candidate_ids:
+            row = rows_by_id.get(cid)
+            if row is None:
+                continue
+            _, path, title_chain, text, layer, verified, _tags, ordinal = row
+            try:
+                verified_date = date.fromisoformat(verified) if verified else None
+            except ValueError:
+                verified_date = None
+            fresh = freshness_of(verified_date, today)
+            factor = FRESHNESS_FACTORS[fresh.value]
+            rrf = 0.0
+            if cid in vector_rank:
+                rrf += 1.0 / (RRF_K + vector_rank[cid])
+            if cid in keyword_rank:
+                rrf += 1.0 / (RRF_K + keyword_rank[cid])
+            score = rrf * factor
+            item = {
+                "chunk_id": cid,
+                "path": path,
+                "ordinal": ordinal,
+                "title_chain": json.loads(title_chain),
+                "snippet": _snippet(text),
+                "layer": layer,
+                "verified": verified_date.isoformat() if verified_date else None,
+                "verified_missing": verified_date is None,
+                "freshness": fresh.value,
+                "freshness_factor": factor,
+                "vector_rank": vector_rank.get(cid),
+                "keyword_rank": keyword_rank.get(cid),
+                "vector_distance": round(vector_distance[cid], 4) if cid in vector_distance else None,
+                "rrf_score": round(rrf, 6),
+                "score": round(score, 6),
+                "conflict_group": None,
+                "preferred": None,
+                "conflict_with": None,
+            }
+            scored.append((score, rrf, cid, item))
+
+        # 融合分降序；同分按原始 RRF 降序，再按 chunk_id 稳定排序
+        scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
+        items = [t[3] for t in scored[:k]]
+
+        _mark_conflicts(conn, items)
+    finally:
+        conn.close()
+
+    if not items:
+        low, reason = True, "no_hits"
+    elif mode == "hybrid":
+        low = items[0]["score"] < LOW_CONFIDENCE_HYBRID_MIN_SCORE
+        reason = "top1_below_threshold" if low else None
+    elif mode == "keyword":
+        low = items[0]["score"] < LOW_CONFIDENCE_KEYWORD_MIN_SCORE
+        reason = "top1_below_threshold" if low else None
+    else:
+        top_distance = items[0]["vector_distance"]
+        low = top_distance is None or top_distance > LOW_CONFIDENCE_VECTOR_MAX_DISTANCE
+        reason = "top1_distance_above_threshold" if low else None
+
+    return {
+        "query": query,
+        "k": k,
+        "mode": mode,
+        "count": len(items),
+        "results": items,
+        "low_confidence": low,
+        "low_confidence_reason": reason,
+        "low_confidence_thresholds": thresholds(),
+    }

@@ -4,6 +4,12 @@
 
 ## 未发布
 
+### M6 段2：检索接口（`/index/rebuild` + `/search`）
+
+- **`POST /index/rebuild`**：对沙盒库切分 + 向量化，返回 chunk 数、耗时、模型名、维度、增量跳过数（另有 `rebuilt_chunks` / `rebuilt_files` / `removed_files` / `changed_paths` / `removed_paths` / `index_bytes` / `full_rebuild`）。增量按文件 sha256 只重算变更/新增篇并清理已删除篇；模型/维度/schema 不一致自动全量重建。
+- **`GET /search?q=&k=&mode=hybrid|vector|keyword`**：返回 chunk 列表（路径、标题链、片段、layer、verified、freshness 现算、`vector_rank`/`keyword_rank`、`rrf_score`/`score`、`conflict_group`/`preferred`）与 `low_confidence`。融合 RRF `k=60`；保鲜降权 fresh `1.0` / aging `0.9` / stale `0.7` / missing `1.0`（标 `verified_missing`）；冲突对双命中时两条都保留并标注 preferred；`low_confidence` 阈值初值待 M7 评估集校准（响应 `low_confidence_thresholds` 明示）。
+- **鉴权与沙盒**：两个新接口纳入可选 Bearer token 保护（`/index`、`/search` 前缀）；索引写只落沙盒目录（默认 `.sandbox/index.sqlite`），不动 `sample-vault/` 原件。
+
 ### 安全修复
 
 - **API 访问令牌（可选）**：设置环境变量 `MEMLAYERS_TOKEN` 后，所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`）要求 `Authorization: Bearer <token>`，缺失/错误返回 `401`；静态页面与 `GET /health` 豁免。前端从 `localStorage` 读 token 并在 401 时弹窗填入，页面可直接打开。未设 token 时行为与之前完全一致（loopback 本地演示）。
