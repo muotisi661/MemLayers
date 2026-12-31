@@ -37,6 +37,9 @@ MemLayers 是它之上的「应用」：把同一套治理理念做成可交互�
 python -m venv .venv
 .venv\Scripts\activate            # Windows；Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
+# 或 uv pip install -e .（依赖已锁版本在 pyproject.toml）
+# M6 检索层依赖：fastembed==0.10.1（BAAI/bge-small-zh-v1.5，首次运行下载 ONNX 模型，无 PyTorch）
+# 与 sqlite-vec==0.1.9（pre-v1，锁版本；换 embedding 模型必须重建索引）
 # 一条命令启动（默认 127.0.0.1:8000，可用 MEMLAYERS_HOST / MEMLAYERS_PORT 覆盖）
 python -m backend.app
 # 等价写法：uvicorn backend.app:app --host 127.0.0.1 --port 8000
@@ -99,6 +102,7 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 | `MEMLAYERS_SANDBOX_DIR` | `.sandbox/vault/` | 沙盒副本目录（已 `.gitignore`） |
 | `MEMLAYERS_HOST` / `MEMLAYERS_PORT` | `127.0.0.1` / `8000` | 监听地址 |
 | `MEMLAYERS_TOKEN` | 未设（不鉴权） | 可选访问令牌；设定后 API 要求 `Authorization: Bearer <token>`，静态页与 `/health` 豁免 |
+| `MEMLAYERS_INDEX_PATH` | `.sandbox/index.sqlite` | M6 检索索引单文件 SQLite（落沙盒目录，已 `.gitignore`） |
 
 ### 沙盒与读写口径
 

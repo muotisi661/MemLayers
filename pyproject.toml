@@ -1,0 +1,14 @@
+[project]
+name = "memlayers"
+version = "0.1.0"
+description = "带分层记忆治理的个人 AI Agent 系统"
+requires-python = ">=3.12"
+dependencies = [
+    # 第一期 API 与测试
+    "fastapi==0.169.1",
+    "uvicorn==0.58.0",
+    "httpx==0.29.0",
+    # M6 段1 检索层：ONNX CPU embedding + SQLite 向量扩展（pre-v1，锁版本）
+    "fastembed==0.10.1",
+    "sqlite-vec==0.1.9",
+]
