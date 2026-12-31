@@ -4,6 +4,12 @@
 
 ## 未发布
 
+### M8 前置：low_confidence 分数阈值按 k=30 重校
+
+- **阈值重校**（`backend/search.py`）：RRF k=60 → 30 后融合分尺度约翻倍，按 k=30 / stale 0.85 重新校准分数兜底：`hybrid_min_score` 0.022 → **0.054**（支持题 top-1 最低 0.054839，F04）、`keyword_min_score` 0.011 → **0.027**（支持题最低 0.027419，F04）；`vector_max_distance` 不经过 RRF，复核维持 **0.558**。取法沿用 M6「支持题零误拒」上界下方。覆盖率口径 `COVERAGE_MIN=0.65` 不动。
+- **评估（公开集 30 题，三模式重跑）**：hybrid Recall@5 0.94 / 引用 0.92 / 冲突 1.0 / 拒答 1.0、keyword 0.92 / 0.88 / 1.0 / 1.0、vector 0.92 / 0.88 / 1.0 / 1.0，与 M7 段2 逐项一致；25 道支持题 0 误拒；hybrid N27 由覆盖率改由 `top1_below_threshold` 拦截（分数兜底重新生效）。分布边界与依据见 `docs/eval-log.md`。
+- **测试**：新增阈值重校断言用例；pytest 全过、ruff 干净。
+
 ### M7 段2：检索参数调优 + 漏召回分析（收官段）
 
 - **默认参数调整**（`backend/search.py`）：RRF `k` 60 → **30**；保鲜降权 stale 系数 0.7 → **0.85**（fresh 1.0 / aging 0.9 / missing 1.0 不变）。依据：12 组参数网格（stale 0.5/0.7/0.85/1.0 × RRF k 30/60/100，每组重跑 30 题三模式）里 hybrid Recall@5 0.94 / 引用正确率 0.92 并列第一且冲突/拒答均 1.0；该组合把 vector 路 Recall@5 0.82 → 0.92、引用正确率 0.76 → 0.88（hybrid/keyword 零回退）。stale=1.0 因冲突正确率掉到 0.8 被淘汰。全表见 `docs/eval-log.md`，扫描脚本 `eval/sweep_m7.py`。

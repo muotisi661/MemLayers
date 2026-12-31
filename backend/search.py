@@ -32,10 +32,12 @@ RRF_K = 30
 # 保鲜降权系数（M7 段2 参数扫描选定，全表与依据见 docs/eval-log.md）
 FRESHNESS_FACTORS = {"fresh": 1.0, "aging": 0.9, "stale": 0.85, "missing": 1.0}
 
-# 无依据降级阈值（2026-12-31 用公开评估集 30 题校准一次，依据见 docs/eval-log.md）：
+# 无依据降级阈值（2026-12-31 按 RRF k=30 / stale 0.85 尺度重校，依据见 docs/eval-log.md）：
 # 无依据题与支持题分数区间重叠时，以「不误拒 25 道支持题」为上界取阈值
-LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.022
-LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.011
+# （hybrid 支持题 top-1 最低 0.054839 F04 → 阈值 0.054；keyword 最低 0.027419 F04 → 0.027）
+# vector 距离阈值不受 RRF k 影响，复核后维持 0.558（F04 最大距离 0.558）
+LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.054
+LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.027
 LOW_CONFIDENCE_VECTOR_MAX_DISTANCE = 0.558
 
 # M7 段1 查询覆盖率判定（第二道判定，与上面分数阈值是 OR 关系，任一触发即 low_confidence）：
@@ -68,7 +70,7 @@ def thresholds() -> dict:
         "keyword_min_score": LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
         "vector_max_distance": LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
         "coverage_min": COVERAGE_MIN,
-        "note": "已用公开评估集无依据题校准（2026-12-31，docs/eval-log.md）；"
+        "note": "已用公开评估集无依据题校准（2026-12-31 按 RRF k=30/stale 0.85 重校，docs/eval-log.md）；"
         "coverage_min 为 M7 段1 新增查询覆盖率判定阈值（与分数阈值 OR）",
     }
 

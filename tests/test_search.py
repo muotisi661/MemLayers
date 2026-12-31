@@ -16,6 +16,9 @@ from backend.indexer import connect, read_meta, rebuild_index
 from backend.search import (
     COVERAGE_MIN,
     FRESHNESS_FACTORS,
+    LOW_CONFIDENCE_HYBRID_MIN_SCORE,
+    LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
+    LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
     RRF_K,
     content_tokens,
     coverage_ratio,
@@ -362,6 +365,19 @@ def test_supported_query_not_low_confidence(built_sample):
     res = search_index(db, "端口", k=5, mode="hybrid", embedder=emb, today=TODAY)
     assert res["low_confidence"] is False
     assert res["low_confidence_reason"] is None
+
+
+def test_low_confidence_score_thresholds_calibrated_for_rrf_k30():
+    # 2026-12-31 按 RRF k=30 / stale 0.85 尺度重校：hybrid 0.054 / keyword 0.027，
+    # vector 距离阈值不受 k 影响维持 0.558（分布依据见 docs/eval-log.md）
+    assert RRF_K == 30
+    assert LOW_CONFIDENCE_HYBRID_MIN_SCORE == 0.054
+    assert LOW_CONFIDENCE_KEYWORD_MIN_SCORE == 0.027
+    assert LOW_CONFIDENCE_VECTOR_MAX_DISTANCE == 0.558
+    t = thresholds()
+    assert t["hybrid_min_score"] == 0.054
+    assert t["keyword_min_score"] == 0.027
+    assert t["vector_max_distance"] == 0.558
 
 
 # ---------- M7 段1：查询覆盖率第二道判定 ----------
