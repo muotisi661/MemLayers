@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### 优化段3：MCP 只读 resources + 跨进程写锁 + 摄入待审区截图
+
+- **MCP 只读资源**（`backend/mcp_server.py`）：默认注册三类只读 resources——`memlayers://layers`、`memlayers://freshness`（静态）与 `memlayers://memory/{+id}`（模板，id 可直接写相对路径斜杠或 `%2F` 编码）；内容复用 `api.get_layers` / `get_freshness` / `get_memory`，与对应工具及 REST 逐字段一致（JSON）；保鲜语义带出——资源描述写明按当前日期现算，freshness 内容含 `at`/`age_days`/`freshness`；写开关 `MEMLAYERS_MCP_WRITE` 不影响资源注册（关/开都注册），工具数与写开关口径不变（五件/十件）；条目不存在抛 `ResourceError`，错误信息保留「记忆不存在」。
+- **跨进程写锁**（`backend/write_lock.py`）：进程内 `RLock` 保留（可重入），外加沙盒目录同级文件锁（默认 `.sandbox/.memlayers-write.lock`，`MEMLAYERS_LOCK_FILE` 可覆盖；Windows 用 `msvcrt.locking`、POSIX 用 `fcntl.flock`，非阻塞抢锁 + 50ms 轮询）；等待超过 `MEMLAYERS_LOCK_TIMEOUT`（默认 10 秒）抛 `LockTimeoutError`，文案含等待秒数、锁文件路径与调大超时的提示，不死等；REST 映射 503（`/feed`、`/dream/preview`、`/ingest/{id}/approve` 等，中文 detail），MCP 写工具转 `ToolError`，CLI `approve`/`discard` 退出码 1 并打印中文错误；REST / MCP / CLI 三入口共用同一把（均走 app 函数内的 `write_lock()`）；锁文件在沙盒 vault 之外，`POST /sandbox/reset` 不误删。
+- **测试**：新增 `tests/test_mcp_resources.py` 5 例（静态/模板资源注册、写开关两态、内容与工具逐字段一致、保鲜语义与描述、memory 斜杠/编码/缺失报错、真实 stdio 子进程）；`tests/test_lock_file.py` 7 例（双进程互斥日志顺序、超时明确报错与环境变量生效、REST 503、MCP ToolError、CLI 退出码 1、进程内可重入与异常后释放）。全量 **309** 个 pytest 用例通过，`ruff check backend tests eval` 无告警。
+- **截图与文档**：`docs/assets/review.png`（1280×940 真实页面「摄入待审」面板，仅 `sample-vault/` 合成内容 + 2 条合成文本待审任务）；README 新增「摄入待审区」截图节、MCP「资源一览」表、环境变量 `MEMLAYERS_LOCK_TIMEOUT` / `MEMLAYERS_LOCK_FILE` 与跨进程写锁口径；落地页新增演示 03「摄入待审区」（五段真实界面）、功能卡片同步 MCP resources / 跨进程写锁 / 摄入待审区，测试数 297 → 309。
+
 ### 语义冲突标注 + 冲突对补入 + 无依据阈值复核
 
 - **语义冲突候选**（`backend/dream.py` `detect_semantic_conflicts`）：在单值冲突（端口/版本/日期/价格/主机）之外新增只读语义冲突检测——同主题（主题词重合 ≥4）+ 同具名键（英文标识符/引号内术语）正负对立（停用/弃用/不再/不要加 vs 当前/实际使用/默认已带）+ 对立从句提及对方标题主题词；归档/会话/快照/画像/索引/变更日志不作冲突源。verified 不同取较新者为 preferred，verified 相同取宣告停用/改动一方。字段兼容原有 `conflict_group` / `preferred` / `conflict_with`，新增 `conflict_kind`、`conflict_supplement` 与响应 `conflict_supplement_count`。

@@ -4,7 +4,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-当前版本 **v0.4.0** · 297 项测试全绿 · MIT。
+当前版本 **v0.4.0** · 309 项测试全绿 · MIT。
 
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md)
 
@@ -59,6 +59,7 @@ python -m backend.app
 - **保鲜时间轴**：拖动日期滑杆（-30 ~ +180 天）调 `GET /freshness?at=`，条目档位（新鲜/临期/过期/缺 verified）与四档计数随基准日现算。
 - **记忆条目与详情**：表格展示标题/路径/标签/verified/保鲜，点击行展开正文与 warnings。
 - **投喂判定**：输入一句话或点四类示例（易腐/约束/流程/判不了）→「判定」调 `POST /feed` 只给结论不落盘 →「写入沙盒」才落盘 →「重置沙盒」调 `POST /sandbox/reset` 恢复初始。
+- **摄入待审**：投喂判定下方的「摄入待审」面板，`GET /ingest` 列出 `pending` 卡片（候选要点、来源、mode 徽标、建议层级、预检相似/冲突标注、阶段耗时），「确认入库」调 `POST /ingest/{id}/approve` 落沙盒、「丢弃」调 `POST /ingest/{id}/discard` 只改状态；失败任务保留错误码与降级提示。
 - **dream 归并**：点「预览归并」调 `POST /dream/preview` 显示 diff（旧句红删线、新句绿、受影响文件与 verified 更新说明；无冲突时显示明确空状态）→「应用到沙盒」调 `POST /dream/apply` 只写沙盒并刷新四层板/条目表/保鲜计数 → 再次预览应显示无冲突 → 重置沙盒后冲突对恢复。
 - **记忆问答**：输入问题（或点冲突/流程/无依据三题示例）→「提问」调 `POST /ask`，展示回答、`mode` 徽标（`llm` 生成 / `extractive` 摘录式降级）、引用出处列表（编号 + 标题链 + 路径 + layer + 保鲜档位 + verified 徽标，点路径可展开条目详情）、冲突提示（冲突组、preferred 与取代关系）、`low_confidence` 时的「不知道」态与降级原因；「重建索引」按钮调 `POST /index/rebuild` 现建索引（首次没索引时 `/ask` 会返回 400 提示先建索引）。
 - **移动端与无障碍**：390px 宽单列不溢出；键盘焦点可见；尊重 `prefers-reduced-motion`。
@@ -84,6 +85,12 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 ![投喂判定：易腐示例判定为 L1 并写入沙盒](docs/assets/feed.png)
 
 填入易腐示例「本地端口是 8080」→「判定」给出层级 L1 与理由 →「写入沙盒」落副本并留回执。
+
+### 摄入待审区
+
+![摄入待审区：两张待审卡片的候选要点、mode 徽标、相似/冲突预检与确认入库按钮](docs/assets/review.png)
+
+两条合成文本摄入任务停在 `pending` 待审区：卡片展示候选要点、`mode: extractive 摘录式` 与降级原因、建议层级、预检相似路径与冲突说明（仅标注不拦截）、阶段耗时与任务 ID；点「确认入库」才经 `/feed` 规则落沙盒，「丢弃」只改状态。
 
 ### dream 归并
 
@@ -132,12 +139,15 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 | `MEMLAYERS_LLM_MODEL` | 未设（摘录式降级） | M8 问答 LLM 模型名 |
 | `MEMLAYERS_LLM_API_KEY` | 未设（不发鉴权头） | 可选；设置后以 `Authorization: Bearer *** 调用 LLM |
 | `MEMLAYERS_LLM_TIMEOUT` | `60` | 可选；LLM 请求超时秒数 |
+| `MEMLAYERS_LOCK_TIMEOUT` | `10` | 跨进程写锁等待超时秒数（超时返回明确错误，不死等） |
+| `MEMLAYERS_LOCK_FILE` | `.sandbox/.memlayers-write.lock` | 跨进程写锁文件（默认沙盒目录同级，reset 不误删） |
 
 ### 沙盒与读写口径
 
 - 启动时把源 vault 复制到沙盒目录；**所有只读接口（`/layers`、`/memories`、`/memories/{id}`、`/freshness`）统一读沙盒**，写接口只写沙盒，样本源 `sample-vault/` 永不被改写。
 - `POST /sandbox/reset` 一键清空沙盒并从源重新复制，reset 后沙盒即样本原件；`GET /sandbox` 看沙盒状态。
 - `POST /ingest` 摄入是 feed 的上游：建任务时同步完成抓取/提炼/预检并存 `pending`，**默认不落盘记忆库**；只有 `POST /ingest/{id}/approve` 才走 `run_feed(apply=True)` 落沙盒（持写锁），`POST /ingest/{id}/discard` 只改状态。任务与候选存 `.sandbox/ingest/`（沙盒同级目录，不进 `sample-vault`）。
+- **跨进程写锁**：所有写路径（REST `/feed`、`/dream/*`、`/ingest/{id}/approve|discard`，MCP 写工具，CLI `approve|discard`）共用 `backend/write_lock.py` 的进程内 `RLock` + 沙盒目录文件锁（`.sandbox/.memlayers-write.lock`，Windows `msvcrt.locking` / POSIX `fcntl.flock`）；等待超过 `MEMLAYERS_LOCK_TIMEOUT`（默认 10 秒）抛明确中文错误（REST 503、MCP ToolError、CLI 退出码 1），不会无限阻塞。
 - `POST /feed` 投喂判定（规则引擎 v1）：返回判定层级 + 理由 + 目标路径建议；`apply=true` 才写入沙盒。规则顺序：易腐值 → 约束/偏好（L0 候选，满时只给挤掉建议不自动挤）→ 流程/步骤 → 长文/资料 → 一句话事实 → 判不了进 inbox。
 - `POST /dream/preview` 归并预览：输入两条冲突条目 id（`{"ids": ["kernel/KERNEL.md", "memory/facts/local-model-port.md"]}`），省略 `ids` 则自动检测样本库冲突对；返回旧句→新句改写 diff、受影响文件与 `fingerprint`，**不落盘**。改写口径是改写原句不留补丁（旧值整句更新，去掉「旧记录/待归并」类括号注释），并把目标条目的 `verified` 更新为两者较新日期。冲突判定覆盖同主题同类型「单值对单值」的可判定值：端口、版本号（`版本 v1.2.0` / `1.2.0`）、日期（`截止日期：2027-01-31` / `2027年2月1日`）、价格/金额（`¥199/月` / `2500 元/年`）、IP/主机名（IPv4 字面量、`主机 api.example.com`）；主题词重合 ≥2 且归一化后值不同才判冲突，同义写法（`¥199/月` = `199 元/月`）不误报，正文裸日期/小数/容量数字/同类型多值不收（宁漏勿错杀）。`conflicts[].kind` / `rewrites[].kind` 为 `port`/`version`/`date`/`price`/`host`。
 - `POST /dream/apply` 应用归并：把预览改写写入沙盒副本，返回回执（`changed_files`、改后片段 `after_snippet`）；`POST /sandbox/reset` 一键恢复样本原件。**apply 前冲突重检**：请求体可带 `expected`（预览返回的 `fingerprint`），apply 在写锁内重新跑冲突检测后比对指纹，预览后状态已变（冲突消失/新增、目标文件被改）返回 `409` 拒绝并说明当前冲突状态，不改写任何文件；须重新预览后再应用。省略 `expected` 时按当前最新方案应用（兼容旧调用）。
@@ -351,7 +361,7 @@ python -m backend.ingest_cli add "<url 或 文本>" [--title 标题]   # http(s)
 
 ## MCP 接入（stdio；默认只读，写工具默认关闭）
 
-MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；写工具（M12 的 `feed_memory` / `dream_preview` / `dream_apply`，M15 的 `ingest_url` / `list_pending`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
+MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时注册五件只读工具与三类只读资源（`memlayers://layers` / `memlayers://freshness` / `memlayers://memory/{id}`，见下文「资源一览」），写工具（M12 的 `feed_memory` / `dream_preview` / `dream_apply`，M15 的 `ingest_url` / `list_pending`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）；写开关不影响资源注册。
 
 启动命令（客户端拉起时用同一条命令，不需要先启动 HTTP 服务）：
 
@@ -370,6 +380,16 @@ python -m backend.mcp_server
 | `list_layers` | 无 | 四层概览：每层条目数与字符占用，L0 拆 `KERNEL.md` / `user.md` 子项配额与占用率。与 `GET /layers` 一致 |
 | `get_memory` | `id`（str，必填；相对 vault 的路径，如 `memory/facts/local-model-port.md`） | 单条详情：`id`/`title`/`tags`/`verified`/`freshness`/`content`/`path`/`warnings`，`freshness` 按当前日期现算；不存在返回错误。与 `GET /memories/{id}` 一致 |
 | `freshness_report` | 无 | 保鲜报告：每条记忆的 `verified`/`age_days`/`freshness` 与汇总计数，按当天现算。与 `GET /freshness` 一致 |
+
+### 资源一览（只读 resources，默认注册）
+
+三类只读资源（`resources/list` 返回两个静态资源 + 一个 `resources/templates/list` 模板），内容为 JSON、与对应只读工具逐字段一致；写开关关/开都注册，均为只读、不改库：
+
+| 资源 URI | 模板 | 内容与语义 |
+|---|---|---|
+| `memlayers://layers` | 静态 | 四层记忆概览：每层条目数与字符占用，L0 拆 `KERNEL.md` / `user.md` 子项配额与占用率。与 `list_layers` 工具、`GET /layers` 一致 |
+| `memlayers://freshness` | 静态 | 时间轴保鲜报告：按**当前日期现算**每条记忆的 `verified`/`age_days`/`freshness` 与汇总计数，保鲜状态不落盘。与 `freshness_report` 工具、`GET /freshness` 一致 |
+| `memlayers://memory/{+id}` | 模板 | 按 id（相对 vault 的路径，可直接写斜杠如 `memlayers://memory/memory/facts/local-model-port.md`，也支持 `%2F` URL 编码）读单条详情：`id`/`title`/`tags`/`verified`/`freshness`/`content`/`path`/`warnings`，`freshness` 按当前日期现算；不存在返回明确错误。与 `get_memory` 工具、`GET /memories/{id}` 一致 |
 
 ### 口径（原样透传，不二次加工）
 
@@ -403,7 +423,7 @@ python -m backend.mcp_server
 
 - **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂与归并（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 工具，删改全库仍需人工走 REST。
 - **M15 摄入工具不越权**：`ingest_url` 只建待审（`pending`）任务、`list_pending` 只读摘要，二者都**不暴露 approve/discard**——是否入库必须由人在网页面板、REST `POST /ingest/{id}/approve` 或 CLI 里确认（工具描述与 server instructions 已写明）。
-- **feed 写与 dream apply 共用一把进程内写锁**（`backend/write_lock.py` 的 `WRITE_LOCK`，`threading.RLock`），REST 与 MCP 同一把，并发写串行、不会交错改写。
+- **feed 写与 dream apply 共用一把写锁**（`backend/write_lock.py`）：进程内 `WRITE_LOCK`（`threading.RLock`，可重入）+ 沙盒目录跨进程文件锁（默认 `.sandbox/.memlayers-write.lock`，Windows `msvcrt.locking` / POSIX `fcntl.flock`），REST、MCP、CLI 三入口同一把，并发写串行、不会交错改写；等锁超时（`MEMLAYERS_LOCK_TIMEOUT`，默认 10 秒）返回明确中文错误（REST 503 / MCP ToolError / CLI 退出码 1），不死等。
 - **`dream_apply` 必须带 `dream_preview` 的 `fingerprint`**：`dream_apply` 内部复用 `run_dream_apply`，与 REST `POST /dream/apply` 同锁同重检；预览后状态已变会被拒绝（REST 为 `409`）且不改写任何文件，须重新预览后再应用。省略 `expected` 仅保留兼容，不建议客户端走该路径。
 
 ### 真客户端验收（Antigravity，2027-01-01）

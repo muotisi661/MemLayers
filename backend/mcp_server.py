@@ -15,6 +15,12 @@
 - list_pending：复用 app.get_ingest_list(status="pending")（待审任务摘要，与 REST GET /ingest?status=pending 同字段）
 M15 红线：不暴露 approve/discard——批准留给人（网页面板 / REST / CLI），工具描述写明。
 
+只读资源（优化段3，默认注册，与写开关无关、始终只读）：
+- memlayers://layers：四层概览（内容与 list_layers / GET /layers 一致）
+- memlayers://freshness：时间轴保鲜报告（内容与 freshness_report / GET /freshness 一致，按当前日期现算）
+- memlayers://memory/{+id}：单条记忆详情（内容与 get_memory / GET /memories/{id} 一致，freshness 现算；
+  id 为相对 vault 路径，可直接写斜杠或 URL 编码）
+
 配置沿用现有环境变量（MEMLAYERS_VAULT / MEMLAYERS_SANDBOX_DIR /
 MEMLAYERS_INDEX_PATH / MEMLAYERS_LLM_*），不新增配置文件；默认 sample-vault。
 stdio 红线：stdout 只走协议，日志全部 stderr，无启动横幅、无 print。
@@ -29,11 +35,12 @@ from typing import Literal
 
 from fastapi import HTTPException
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
 from . import __version__
 from . import app as api
 from .app import run_ask, run_dream_apply, run_dream_preview, run_feed, run_search
+from .write_lock import LockTimeoutError
 
 VERSION = __version__
 WRITE_ENV = "MEMLAYERS_MCP_WRITE"
@@ -43,6 +50,8 @@ _READ_INSTRUCTIONS = (
     "preferred 与 low_confidence 语义原样透传：检测到冲突时以 preferred 条目为准；"
     "low_confidence 为真表示库内无足够依据，必须明确回答不知道，不得编造。"
     "检索与问答需要索引已存在，否则返回索引未建立的错误提示。"
+    "只读资源 memlayers://layers、memlayers://freshness、memlayers://memory/{id}"
+    " 与对应只读工具内容一致（JSON），新鲜度按当前日期现算；写开关不影响资源注册。"
 )
 
 _WRITE_INSTRUCTIONS = (
@@ -145,6 +154,58 @@ def create_server(write: bool | None = None) -> MCPServer:
         """生成保鲜报告（只读，按当前日期现算）。"""
         return api.get_freshness(at=None)
 
+    # ---------- 只读资源（优化段3）：默认注册，写开关不影响 ----------
+
+    def _as_json(payload: dict) -> str:
+        return json.dumps(payload, ensure_ascii=False)
+
+    @srv.resource(
+        "memlayers://layers",
+        name="layers",
+        title="四层记忆概览",
+        description=(
+            "四层记忆概览（只读，JSON）：每层条目数与字符占用，L0 拆 KERNEL.md / user.md "
+            "子项配额与占用率；内容与 list_layers 工具、REST GET /layers 一致。"
+        ),
+        mime_type="application/json",
+    )
+    def layers_resource() -> str:
+        """四层概览资源（内容与 list_layers 工具一致）。"""
+        return _as_json(api.get_layers())
+
+    @srv.resource(
+        "memlayers://freshness",
+        name="freshness",
+        title="保鲜报告（今天）",
+        description=(
+            "时间轴保鲜报告（只读，JSON）：按当前日期现算每条记忆的 verified/age_days/freshness "
+            "与汇总计数，保鲜状态不落盘；内容与 freshness_report 工具、REST GET /freshness 一致。"
+        ),
+        mime_type="application/json",
+    )
+    def freshness_resource() -> str:
+        """保鲜报告资源（内容与 freshness_report 工具一致）。"""
+        return _as_json(api.get_freshness(at=None))
+
+    @srv.resource(
+        "memlayers://memory/{+id}",
+        name="memory",
+        title="单条记忆详情",
+        description=(
+            "按 id 读取单条记忆详情（只读，JSON）：id 为相对 vault 的路径，可直接写斜杠"
+            "（如 memlayers://memory/memory/facts/local-model-port.md）或 URL 编码；"
+            "返回 id/title/tags/verified/freshness/content/path/warnings，freshness 按当前日期现算。"
+            "内容与 get_memory 工具、REST GET /memories/{id} 一致；不存在时报错。"
+        ),
+        mime_type="application/json",
+    )
+    def memory_resource(id: str) -> str:
+        """单条记忆详情资源（内容与 get_memory 工具一致）。"""
+        try:
+            return _as_json(api.get_memory(id))
+        except HTTPException as exc:
+            raise ResourceError(str(exc.detail)) from exc
+
     if enabled:
 
         @srv.tool(
@@ -164,6 +225,8 @@ def create_server(write: bool | None = None) -> MCPServer:
                 return run_feed(text, title=title, apply=apply)
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
+            except LockTimeoutError as exc:
+                raise ToolError(str(exc)) from exc
             except HTTPException as exc:
                 raise ToolError(str(exc.detail)) from exc
 
@@ -181,6 +244,8 @@ def create_server(write: bool | None = None) -> MCPServer:
             try:
                 return run_dream_preview(ids)
             except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            except LockTimeoutError as exc:
                 raise ToolError(str(exc)) from exc
             except HTTPException as exc:
                 raise ToolError(str(exc.detail)) from exc
@@ -201,6 +266,8 @@ def create_server(write: bool | None = None) -> MCPServer:
             try:
                 return run_dream_apply(ids, expected=expected)
             except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            except LockTimeoutError as exc:
                 raise ToolError(str(exc)) from exc
             except HTTPException as exc:
                 raise ToolError(_http_error_text(exc)) from exc

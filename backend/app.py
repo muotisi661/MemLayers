@@ -35,7 +35,7 @@ from .parser import Layer, MemoryEntry, parse_vault
 from .rules import KERNEL_PATH, Decision, classify
 from .sandbox import SandboxError, ensure_sandbox, reset_sandbox, source_dir
 from .search import search_index
-from .write_lock import write_lock
+from .write_lock import LockTimeoutError, write_lock
 
 # L0 子项字符硬上限，与 vendor/amk.py 的 DEFAULT_LIMIT、DEFAULT_USER_LIMIT 口径一致
 L0_KERNEL_LIMIT = 2200  # kernel/KERNEL.md
@@ -131,6 +131,12 @@ app = FastAPI(
     ),
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(LockTimeoutError)
+async def _lock_timeout_handler(_: Request, exc: LockTimeoutError) -> JSONResponse:
+    """跨进程写锁超时 → 503，中文说明哪个锁文件被占用、如何重试。"""
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 @app.middleware("http")

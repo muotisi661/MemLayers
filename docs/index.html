@@ -490,7 +490,7 @@
       <a class="btn-ghost" href="https://github.com/muotisi661/MemLayers#readme">读 README</a>
     </div>
     <ul class="proof" aria-label="项目事实">
-      <li><span class="pdot" aria-hidden="true"></span><strong>297</strong>&nbsp;项测试全绿</li>
+      <li><span class="pdot" aria-hidden="true"></span><strong>309</strong>&nbsp;项测试全绿</li>
       <li><span class="pdot" aria-hidden="true"></span>hybrid Recall@5&nbsp;<strong>0.94</strong></li>
       <li><span class="pdot" aria-hidden="true"></span>本地模型运行，离线可开</li>
       <li><span class="pdot" aria-hidden="true"></span><strong>MIT</strong>&nbsp;开源</li>
@@ -593,9 +593,19 @@
         <p>三题示例、mode 徽标、冲突提示、可点引用出处与「重建索引」按钮，沿用液态玻璃样式与 401 鉴权弹窗。</p>
       </article>
       <article class="glass feature-card">
-        <p class="mono">MCP · python -m backend.mcp_server</p>
+        <p class="mono">MCP · tools + resources</p>
         <h3>MCP 接入（默认只读）</h3>
-        <p>五件只读工具（检索 / 问答 / 四层概览 / 条目详情 / 保鲜报告）走 stdio，Claude Code 与 Cursor 可直接接入；冲突以 preferred 为准，low_confidence 明确说不知道。写工具（feed_memory / dream_preview / dream_apply + 摄入 ingest_url / list_pending）默认关闭，需显式 <code>MEMLAYERS_MCP_WRITE=1</code> 才注册（共十件），只写沙盒副本；ingest_url 只建待审任务、不暴露 approve（批准留给人）；dream_apply 须带 dream_preview 的 fingerprint，状态已变会被拒绝。</p>
+        <p>五件只读工具（检索 / 问答 / 四层概览 / 条目详情 / 保鲜报告）+ 三类只读资源（<code>memlayers://layers</code> / <code>freshness</code> / <code>memory/{id}</code>，内容与工具一致、保鲜按当天现算）走 stdio，Claude Code 与 Cursor 可直接接入；写工具（feed_memory / dream_preview / dream_apply + 摄入 ingest_url / list_pending）默认关闭，需显式 <code>MEMLAYERS_MCP_WRITE=1</code> 才注册（共十件），只写沙盒副本；ingest_url 只建待审任务、不暴露 approve（批准留给人）；dream_apply 须带 dream_preview 的 fingerprint，状态已变会被拒绝。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">.sandbox/.memlayers-write.lock</p>
+        <h3>跨进程写锁</h3>
+        <p>进程内 <code>RLock</code> 之外加沙盒目录文件锁（Windows <code>msvcrt.locking</code> / POSIX <code>flock</code>），REST、MCP、CLI 三入口共用同一把；持锁冲突默认等 10 秒（<code>MEMLAYERS_LOCK_TIMEOUT</code>），超时返回明确错误（REST 503 / MCP ToolError / CLI 退出码 1），不死等。</p>
+      </article>
+      <article class="glass feature-card">
+        <p class="mono">GET /ingest?status=pending</p>
+        <h3>摄入待审区（先审后入）</h3>
+        <p>网页 / 文本 / 音视频摄入先落 <code>pending</code> 待审卡片：候选要点、mode 徽标与降级原因、建议层级、相似/冲突预检与阶段耗时；人工「确认入库」才经 <code>/feed</code> 规则落沙盒，「丢弃」只改状态，失败任务保留错误码与降级提示。</p>
       </article>
     </div>
     <div class="table-scroll glass" style="padding:16px 18px 14px;margin-top:18px">
@@ -617,8 +627,8 @@
   <section class="block wrap" id="demos">
     <div class="sec-head">
       <p class="sec-kicker">See It Work</p>
-      <h2>四段真实界面，看治理怎么跑</h2>
-      <p>截图均取自本机 <code>127.0.0.1:8000</code> 的真实页面，演示数据为虚构样本（12 条），不含真实个人信息。</p>
+      <h2>五段真实界面，看治理怎么跑</h2>
+      <p>截图均取自本机 <code>127.0.0.1:8000</code> 的真实页面，演示数据为虚构样本（12 条记忆 + 2 条合成待审任务），不含真实个人信息。</p>
     </div>
 
     <div class="demo">
@@ -653,9 +663,25 @@
       </figure>
     </div>
 
+    <div class="demo rev">
+      <div class="demo-copy">
+        <p class="kicker">03 · GET /ingest?status=pending</p>
+        <h3>摄入待审区（先审后入）</h3>
+        <p>两条合成文本摄入任务停在 <code>pending</code>：卡片展示候选要点、mode 徽标、建议层级、相似/冲突预检与阶段耗时。批准权留给人——点「确认入库」才经 <code>/feed</code> 规则落沙盒。</p>
+        <ul>
+          <li>预检相似路径 + 分数、冲突说明只标注不拦截</li>
+          <li>mode 徽标区分 llm 生成与 extractive 摘录式降级</li>
+          <li>确认入库 / 丢弃两键；失败任务保留错误码与降级提示</li>
+        </ul>
+      </div>
+      <figure class="glass shot demo-shot">
+        <img src="assets/review.png" width="1280" height="940" alt="摄入待审区界面：两张待审卡片的候选要点、mode 徽标、相似/冲突预检与确认入库按钮" loading="lazy">
+      </figure>
+    </div>
+
     <div class="demo">
       <div class="demo-copy">
-        <p class="kicker">03 · POST /dream/preview</p>
+        <p class="kicker">04 · POST /dream/preview</p>
         <h3>dream 归并</h3>
         <p>两条记忆冲突时，预览 diff：旧句红删线、新句绿。改写原句而不是叠补丁，并把 <code>verified</code> 更新为较新日期。</p>
         <ul>
@@ -671,7 +697,7 @@
 
     <div class="demo rev">
       <div class="demo-copy">
-        <p class="kicker">04 · POST /ask</p>
+        <p class="kicker">05 · POST /ask</p>
         <h3>记忆问答</h3>
         <p>输入问题走 hybrid 检索，回答带引用编号。命中冲突对时明确指出并以 <code>preferred</code> 为准；库内没有依据时拒答，不自由发挥。</p>
         <ul>
@@ -731,7 +757,7 @@ cd MemLayers
           <li>访问 <code>GET /health</code> 做连通性探针</li>
           <li>先调 <code>POST /index/rebuild</code> 建检索索引，再用页面底部「记忆问答」或 <code>POST /ask</code> 提问</li>
         </ol>
-        <p class="small">监听地址可用 <code>MEMLAYERS_HOST</code> / <code>MEMLAYERS_PORT</code> 覆盖；问答 LLM 用 <code>MEMLAYERS_LLM_BASE_URL</code> / <code>MEMLAYERS_LLM_MODEL</code> / <code>MEMLAYERS_LLM_API_KEY</code> / <code>MEMLAYERS_LLM_TIMEOUT</code> 配置；<code>pytest -q</code> 跑 297 项测试。</p>
+        <p class="small">监听地址可用 <code>MEMLAYERS_HOST</code> / <code>MEMLAYERS_PORT</code> 覆盖；问答 LLM 用 <code>MEMLAYERS_LLM_BASE_URL</code> / <code>MEMLAYERS_LLM_MODEL</code> / <code>MEMLAYERS_LLM_API_KEY</code> / <code>MEMLAYERS_LLM_TIMEOUT</code> 配置；<code>pytest -q</code> 跑 309 项测试。</p>
       </div>
     </div>
   </section>
