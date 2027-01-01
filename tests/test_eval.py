@@ -3,6 +3,7 @@ from pathlib import Path
 
 from eval.run_eval import (
     load_eval_set,
+    parse_category_counts,
     score_question,
     summarize,
     validate_eval_set,
@@ -26,6 +27,64 @@ def test_eval_set_validates_schema_and_paths():
     assert cats.count("cross") == 8
     assert cats.count("conflict") == 5
     assert cats.count("no_evidence") == 5
+
+
+def test_validate_eval_set_custom_counts_and_total(tmp_path: Path):
+    """题量与类型分布可配置；默认口径仍按公开集 30 题校验。"""
+    (tmp_path / "a.md").write_text("# A\n", encoding="utf-8")
+    data = {
+        "version": "test",
+        "questions": [
+            {
+                "id": "F01",
+                "category": "fact",
+                "question": "端口",
+                "expected": [{"path": "a.md", "title_chain": ["A"]}],
+            },
+            {
+                "id": "N01",
+                "category": "no_evidence",
+                "question": "天气",
+                "expected": [],
+            },
+        ],
+    }
+    # 默认口径（30 题 / 12-8-5-5）不受影响：2 题集仍报错
+    problems = validate_eval_set(data, tmp_path)
+    assert any("题目总数应为 30" in p for p in problems)
+    # 自定义分布通过
+    assert (
+        validate_eval_set(
+            data, tmp_path, expected_counts={"fact": 1, "no_evidence": 1}
+        )
+        == []
+    )
+    # 自定义总数通过（分布仍按自定义）
+    assert (
+        validate_eval_set(
+            data, tmp_path, expected_counts={"fact": 1}, expected_total=2
+        )
+        == []
+    )
+    # 分布不符时报错
+    bad = validate_eval_set(data, tmp_path, expected_counts={"fact": 2})
+    assert any("fact 应为 2 题" in p for p in bad)
+
+
+def test_parse_category_counts():
+    assert parse_category_counts("fact=8,cross=5,conflict=3,no_evidence=4") == {
+        "fact": 8,
+        "cross": 5,
+        "conflict": 3,
+        "no_evidence": 4,
+    }
+    for bad in ("fact", ""):
+        try:
+            parse_category_counts(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"应拒绝非法输入：{bad!r}")
 
 
 def test_eval_set_expected_paths_and_title_chains_exist_in_index(tmp_path: Path):

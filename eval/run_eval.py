@@ -46,14 +46,43 @@ def load_eval_set(path: Path = EVAL_SET_PATH) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def validate_eval_set(data: dict, vault: Path = DEFAULT_VAULT) -> list[str]:
-    """校验评估集结构与期望路径存在性，返回问题列表（空列表为通过）。"""
+def parse_category_counts(text: str) -> dict[str, int]:
+    """解析命令行 `fact=8,cross=5,conflict=3,no_evidence=4` 为分布 dict。"""
+    out: dict[str, int] = {}
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"类型分布格式应为 cat=n：{part}")
+        cat, _, n = part.partition("=")
+        out[cat.strip()] = int(n)
+    if not out:
+        raise ValueError("类型分布为空")
+    return out
+
+
+def validate_eval_set(
+    data: dict,
+    vault: Path = DEFAULT_VAULT,
+    expected_counts: dict[str, int] | None = None,
+    expected_total: int | None = None,
+) -> list[str]:
+    """校验评估集结构与期望路径存在性，返回问题列表（空列表为通过）。
+
+    题量与类型分布可由 `expected_counts` / `expected_total` 覆盖；
+    都不传时沿用公开集 v1.0 口径（30 题，12/8/5/5）。
+    """
     problems: list[str] = []
     questions = data.get("questions", [])
-    if len(questions) != 30:
-        problems.append(f"题目总数应为 30，实际 {len(questions)}")
+    counts_expected = dict(CATEGORY_COUNTS if expected_counts is None else expected_counts)
+    total_expected = (
+        expected_total if expected_total is not None else sum(counts_expected.values())
+    )
+    if len(questions) != total_expected:
+        problems.append(f"题目总数应为 {total_expected}，实际 {len(questions)}")
     counts = Counter(q.get("category") for q in questions)
-    for cat, want in CATEGORY_COUNTS.items():
+    for cat, want in counts_expected.items():
         if counts.get(cat, 0) != want:
             problems.append(f"{cat} 应为 {want} 题，实际 {counts.get(cat, 0)}")
     ids = [q.get("id") for q in questions]
@@ -319,10 +348,30 @@ def main() -> None:
     parser.add_argument("--modes", type=str, default=",".join(MODES))
     parser.add_argument("--json", type=Path, default=None, help="完整结果 JSON 输出路径")
     parser.add_argument("--calibrate", action="store_true", help="额外打印阈值校准分布")
+    parser.add_argument(
+        "--expected-counts",
+        type=str,
+        default=None,
+        help="覆盖类型分布校验，如 fact=8,cross=5,conflict=3,no_evidence=4（默认公开集 12/8/5/5）",
+    )
+    parser.add_argument(
+        "--expected-total",
+        type=int,
+        default=None,
+        help="覆盖题目总数校验（默认取类型分布之和，即公开集 30）",
+    )
     args = parser.parse_args()
 
     eval_set = load_eval_set(args.eval_set)
-    problems = validate_eval_set(eval_set, args.vault)
+    expected_counts = (
+        parse_category_counts(args.expected_counts) if args.expected_counts else None
+    )
+    problems = validate_eval_set(
+        eval_set,
+        args.vault,
+        expected_counts=expected_counts,
+        expected_total=args.expected_total,
+    )
     if problems:
         for p in problems:
             print(f"[评估集校验失败] {p}", file=sys.stderr)
