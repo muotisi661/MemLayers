@@ -7,10 +7,10 @@
 - get_memory：复用 app.get_memory（与 REST /memories/{id} 同字段）
 - freshness_report：复用 app.get_freshness（与 REST /freshness 同字段）
 
-写工具（M12，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1 时注册）：
+写工具（M12，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1 时注册，共三件、合计八件）：
 - feed_memory：复用 app.run_feed（与 REST POST /feed 同判定、同沙盒口径，走同一把写锁）
 - dream_preview：复用 app.run_dream_preview（只读预览，不落盘）
-本段不暴露 dream_apply（下一段）。
+- dream_apply：复用 app.run_dream_apply（与 REST POST /dream/apply 同锁同重检，只写沙盒副本）
 
 配置沿用现有环境变量（MEMLAYERS_VAULT / MEMLAYERS_SANDBOX_DIR /
 MEMLAYERS_INDEX_PATH / MEMLAYERS_LLM_*），不新增配置文件；默认 sample-vault。
@@ -29,7 +29,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
 from . import app as api
-from .app import run_ask, run_dream_preview, run_feed, run_search
+from .app import run_ask, run_dream_apply, run_dream_preview, run_feed, run_search
 
 VERSION = __version__
 WRITE_ENV = "MEMLAYERS_MCP_WRITE"
@@ -42,9 +42,10 @@ _READ_INSTRUCTIONS = (
 )
 
 _WRITE_INSTRUCTIONS = (
-    "写工具已启用（MEMLAYERS_MCP_WRITE=1）：feed_memory 写入只落沙盒副本（源 vault 只读，"
+    "写工具已启用（MEMLAYERS_MCP_WRITE=1，共三件）：feed_memory 写入只落沙盒副本（源 vault 只读，"
     "POST /sandbox/reset 可恢复），判定口径与 REST POST /feed 一致；dream_preview 只读预览、"
-    "不改库；本 server 不提供 dream_apply，应用归并仍走 REST POST /dream/apply。"
+    "不改库并返回 fingerprint；dream_apply 应用归并前必须先经 dream_preview 拿到 fingerprint "
+    "并以 expected 传入，预览后状态已变会被拒绝（409）且不改写任何文件，写入同样只落沙盒副本。"
 )
 
 
@@ -157,14 +158,34 @@ def create_server(write: bool | None = None) -> MCPServer:
                 "dream 归并预览（只读，不落盘、不改库）：自动检测 L0/L1 同主题端口冲突"
                 "（或显式传两条 ids），返回 conflict/mode/conflicts/rewrites/affected_files/"
                 "files(diff)/warnings/fingerprint，applied 恒为 false。改写口径：以 verified "
-                "较新者为准，整行替换旧端口并去掉补丁性括号注释；fingerprint 供 REST "
-                "POST /dream/apply 的 expected 对账（状态已变会被 409 拒绝）。"
+                "较新者为准，整行替换旧端口并去掉补丁性括号注释；fingerprint 须原样传给 "
+                "dream_apply 的 expected（apply 前会重检，状态已变会被拒绝）。"
             )
         )
         def dream_preview(ids: list[str] | None = None) -> dict:
             """归并预览（只读）。ids 省略自动检测；显式传正好两条条目 id。"""
             try:
                 return run_dream_preview(ids)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            except HTTPException as exc:
+                raise ToolError(str(exc.detail)) from exc
+
+        @srv.tool(
+            description=(
+                "应用 dream 归并到沙盒副本（写工具）：与 REST POST /dream/apply 同锁同重检，"
+                "只写沙盒副本（源 vault 只读，POST /sandbox/reset 可恢复）。"
+                "必须先调用 dream_preview 拿到 fingerprint 并以 expected 传入；apply 在写锁内"
+                "重跑冲突检测并比对指纹，预览后状态已被改动（冲突消失/新增、目标文件被改）"
+                "会以 409 拒绝且零改写，需重新 dream_preview 后再应用。"
+                "expected 省略时按当前最新方案应用（兼容路径，不推荐）。"
+                "返回字段与 REST POST /dream/apply 一致（applied/changed_files/receipt 等）。"
+            )
+        )
+        def dream_apply(expected: str | None = None, ids: list[str] | None = None) -> dict:
+            """应用归并（写沙盒副本）。expected 传 dream_preview 返回的 fingerprint。"""
+            try:
+                return run_dream_apply(ids, expected=expected)
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
             except HTTPException as exc:

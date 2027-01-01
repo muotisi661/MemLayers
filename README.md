@@ -228,7 +228,7 @@ python -m backend.app
 
 ## MCP 接入（stdio；v0.3.0 只读，写工具默认关闭）
 
-MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；M12 起的低风险写工具（`feed_memory` / `dream_preview`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
+MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；M12 的写工具（`feed_memory` / `dream_preview` / `dream_apply`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
 
 启动命令（客户端拉起时用同一条命令，不需要先启动 HTTP 服务）：
 
@@ -256,7 +256,7 @@ python -m backend.mcp_server
 
 ### 写工具（默认关闭，`MEMLAYERS_MCP_WRITE=1` 启用，M12 新增）
 
-写工具**默认关闭**：启动子进程时环境变量 `MEMLAYERS_MCP_WRITE` 未设或不为 `1`（`0`、`true` 等都算关）时，`tools/list` 仍只有上面五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册两件写工具（共七件）：
+写工具**默认关闭**：启动子进程时环境变量 `MEMLAYERS_MCP_WRITE` 未设或不为 `1`（`0`、`true` 等都算关）时，`tools/list` 仍只有上面五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册三件写工具（共八件）：
 
 ```json
 "env": { "MEMLAYERS_MCP_WRITE": "1" }
@@ -266,12 +266,19 @@ python -m backend.mcp_server
 |---|---|---|
 | `feed_memory` | `text`（str，必填）；`title`（str，可选）；`apply`（bool，默认 `true`） | 投喂一条记忆，薄封装 `run_feed`，与 `POST /feed` 逐字段一致。判定口径：规则引擎顺序命中即停（易腐值 → L1 facts；约束/偏好祈使 → L0 候选 `kernel/KERNEL.md`；流程/步骤 → L1 procedures；长文 >800 字或链接+出处 → L2 references；其余一句话事实 → L1 facts；判不了 → inbox）。**写入范围**：只写沙盒副本（源 vault 只读，`POST /sandbox/reset` 可恢复）；`apply=false` 只判定不落盘；L0 满时只返回挤掉建议、不自动挤也不写入 |
 | `dream_preview` | `ids`（list[str]，可选；省略自动检测，显式必须正好两条条目 id） | dream 归并只读预览（不落盘、不改库）：返回 `conflict`/`mode`/`conflicts`/`rewrites`/`affected_files`/`files(diff)`/`warnings`/`fingerprint`，`applied` 恒为 `false`，与 `POST /dream/preview` 一致 |
+| `dream_apply` | `expected`（str，可选，但**应当传**：`dream_preview` 返回的 `fingerprint`）；`ids`（list[str]，可选；与预览时保持一致） | dream 归并应用（薄封装 `run_dream_apply`，与 `POST /dream/apply` 同锁同重检、逐字段一致）：在写锁内重跑冲突检测并比对 `expected`，指纹不符（预览后冲突消失/新增、目标文件被改）报错拒绝且**零改写**（对应 REST 的 `409`），需重新预览后再应用；指纹命中才改写目标条目（原句改写 + `verified` 更新），**只写沙盒副本**（源 vault 只读，`POST /sandbox/reset` 可恢复）。省略 `expected` 时按当前最新方案应用（兼容路径，不推荐） |
+
+推荐流程（带指纹对账，避免预览后状态已变导致盲改）：
+
+1. `dream_preview`（`ids` 可选）→ 核对返回的 `conflicts` / `files` diff / `affected_files`，记下 `fingerprint`；
+2. 把该 `fingerprint` 原样传入 `dream_apply(expected=..., ids=...)`；
+3. 若报错提示「预览后状态已变更」：说明期间库已被改动（冲突消失/新增或目标文件被改），**未改写任何文件**，重新 `dream_preview` 核对后再 apply；成功后再次 `dream_preview` 应为 `conflict=false`。
 
 风险与边界：
 
-- **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 与 `dream_apply` 工具，删改全库与归并落盘仍须人工走 REST。
+- **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂与归并（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 工具，删改全库仍需人工走 REST。
 - **feed 写与 dream apply 共用一把进程内写锁**（`backend/write_lock.py` 的 `WRITE_LOCK`，`threading.RLock`），REST 与 MCP 同一把，并发写串行、不会交错改写。
-- **本段不暴露 `dream_apply`**：`dream_preview` 返回的 `fingerprint` 供 REST `POST /dream/apply` 的 `expected` 做 apply 前重检；apply 工具下一段再接。
+- **`dream_apply` 必须带 `dream_preview` 的 `fingerprint`**：`dream_apply` 内部复用 `run_dream_apply`，与 REST `POST /dream/apply` 同锁同重检；预览后状态已变会被拒绝（REST 为 `409`）且不改写任何文件，须重新预览后再应用。省略 `expected` 仅保留兼容，不建议客户端走该路径。
 
 ### 真客户端验收（Antigravity，2027-01-01）
 
@@ -308,7 +315,7 @@ python -m backend.mcp_server
 "env": { "MEMLAYERS_VAULT": "<你的真实 vault 绝对路径>" }
 ```
 
-> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多两件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。写工具默认关闭，开启后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
+> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多三件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。写工具默认关闭，开启后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
 
 ### Cursor 配置
 

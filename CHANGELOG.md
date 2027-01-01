@@ -2,17 +2,24 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## 未发布 — M12 写工具段1（并发锁 + apply 前重检 + MCP 写工具默认关）
+## 未发布 — M12 写工具（并发锁 + apply 前重检 + MCP 三件写工具默认关）
 
-为 MCP 开放写工具扫清前置：写开关默认关闭、写路径共用一把进程内锁、dream apply 前重检，并先上两件低风险工具（`dream_apply` 下一段）。
+为 MCP 开放写工具：写开关默认关闭、写路径共用一把进程内锁、dream apply 前重检，并开放三件写工具（`feed_memory` / `dream_preview` / `dream_apply`）。分两段落地，段2 收口 MCP `dream_apply` 与文档同步。不发版（版本号待维护者拍板，仍为 `0.3.0`），只读五件行为未变。
 
-### 新增
+### 段1：开关、共享写锁、apply 前重检、feed_memory / dream_preview
 
 - **写工具开关（默认关）**：`backend/mcp_server.py` 只在 `MEMLAYERS_MCP_WRITE=1` 时注册写工具（未设/`0`/`true` 等一律只读五件）；`create_server(write=?)` 工厂按开关构建，stdio 子进程同样读取该环境变量。README 新增「写工具（默认关闭）」一节，写明写入范围、判定口径与风险边界。
-- **写工具两件**：`feed_memory(text, title=None, apply=True)` 薄封装 `app.run_feed`（与 `POST /feed` 逐字段一致，只写沙盒副本，`apply=false` 只判定，L0 满只给挤掉建议不写）；`dream_preview(ids=None)` 只读预览不改库，返回 `fingerprint`。本段不暴露 `dream_apply`。
-- **共享写锁**（`backend/write_lock.py`）：`WRITE_LOCK = threading.RLock()` + `write_lock()`，REST `/feed` 写、`/dream/apply`、`/dream/preview` 与 MCP `feed_memory` / `dream_preview` 共用同一把，`backend/app.py` 抽出 `run_feed` / `run_dream_preview` / `run_dream_apply` 供 REST 与 MCP 复用。
+- **写工具两件**：`feed_memory(text, title=None, apply=True)` 薄封装 `app.run_feed`（与 `POST /feed` 逐字段一致，只写沙盒副本，`apply=false` 只判定，L0 满只给挤掉建议不写）；`dream_preview(ids=None)` 只读预览不改库，返回 `fingerprint`。
+- **共享写锁**（`backend/write_lock.py`）：`WRITE_LOCK = threading.RLock()` + `write_lock()`，REST `/feed` 写、`/dream/apply`、`/dream/preview` 与 MCP 写工具共用同一把，`backend/app.py` 抽出 `run_feed` / `run_dream_preview` / `run_dream_apply` 供 REST 与 MCP 复用。
 - **apply 前冲突重检**：`POST /dream/preview` 返回 `fingerprint`（覆盖冲突对、改写方案与受影响文件全文哈希）；`POST /dream/apply` 接受可选 `expected`，在写锁内重跑冲突检测后比对，预览后状态已变（冲突消失/新增/目标文件被改）返回 `409` 并说明当前冲突状态、不改写任何文件；省略 `expected` 按当前最新方案应用（兼容旧调用）。
-- **测试**：新增 `tests/test_m12_write.py`（20 例）：开关两种状态（含真实 stdio 子进程）、`feed_memory` 判定与 REST 一致性及 L0 追加、`dream_preview` 只读与指纹、`WRITE_LOCK` 互斥阻塞、重检 409 拒绝（冲突消失/新增）与命中应用；全量 **200** 个 pytest 用例通过，ruff 无告警。
+- **测试**：新增 `tests/test_m12_write.py`（段1 20 例）：开关两种状态（含真实 stdio 子进程）、`feed_memory` 判定与 REST 一致性及 L0 追加、`dream_preview` 只读与指纹、`WRITE_LOCK` 互斥阻塞、重检 409 拒绝（冲突消失/新增）与命中应用。
+
+### 段2（收口）：MCP dream_apply 工具 + 文档同步
+
+- **MCP `dream_apply(expected=None, ids=None)`**：仅开关开时注册（开关关五件 / 开三件写工具、合计八件），薄封装 `app.run_dream_apply`，与 REST `POST /dream/apply` 同锁同重检、返回逐字段一致，只写沙盒副本（源 vault 只读，`POST /sandbox/reset` 可恢复）。工具描述与 server instructions 写明：必须先 `dream_preview` 拿到 `fingerprint` 并以 `expected` 传入；预览后状态已变会被拒绝（REST 为 `409`）且零改写；省略 `expected` 仅保留兼容路径。参数错误与 REST 同口径（`ValueError` / `HTTPException` 转 `ToolError`）。
+- **测试**：`tests/test_m12_write.py` 补段2 7 例——preview→apply 指纹命中正常改写（只写沙盒、源 vault 不变）、`expected` 不符拒绝零改写（冲突消失/新增两种）、省略 `expected` 兼容路径、与 REST 逐字段及落盘字节一致、持 `WRITE_LOCK` 期间阻塞、参数错误；开关与工具数断言同步为五件/八件、描述断言补 `dream_apply`；全量 **207** 个 pytest 用例通过，`ruff check` 无告警。
+- **文档**：README「写工具」一节补 `dream_apply` 工具行与推荐流程（`dream_preview` → 核对 diff/`fingerprint` → `dream_apply(expected=指纹)`，失败重新预览）；同步「共八件」等计数；落地页测试数与写工具文案同步。
+
 
 ## v0.3.0 — 只读 MCP server（stdio，2027-01-01）
 

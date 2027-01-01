@@ -1,10 +1,12 @@
-"""M12 段1 测试：写工具开关、并发锁、apply 前冲突重检、MCP feed_memory / dream_preview。
+"""M12 测试：写工具开关、并发锁、apply 前冲突重检、MCP 写工具（feed_memory / dream_preview / dream_apply）。
 
 覆盖：
-- MEMLAYERS_MCP_WRITE 开关：未设/非 1 → 五件只读；=1 → 七件（含 feed_memory / dream_preview），
-  含真实 stdio 子进程握手两种状态；
+- MEMLAYERS_MCP_WRITE 开关：未设/非 1 → 五件只读；=1 → 八件（含 feed_memory / dream_preview /
+  dream_apply），含真实 stdio 子进程握手两种状态；
 - feed_memory：判定口径、写入沙盒与 REST POST /feed 逐字段一致，apply=false 不落盘；
 - dream_preview：只读预览不落盘、不改库，返回 fingerprint；
+- dream_apply：preview→apply 指纹命中正常改写沙盒、expected 不符拒绝零改写、省略 expected 兼容路径、
+  与 REST /dream/apply 同锁同重检、逐字段一致；
 - 并发锁：feed 写与 dream apply 共用同一把进程内锁（WRITE_LOCK），持锁期间两者都阻塞；
 - apply 前重检：预览后冲突消失/冲突新增（指纹不一致）→ 409 拒绝且不改写，指纹一致才应用。
 """
@@ -31,7 +33,7 @@ SAMPLE_VAULT = Path(__file__).resolve().parent.parent / "sample-vault"
 OLD_ID = "kernel/KERNEL.md"
 NEW_ID = "memory/facts/local-model-port.md"
 READ_TOOLS = {"search_memories", "ask_memory", "list_layers", "get_memory", "freshness_report"}
-WRITE_TOOLS = {"feed_memory", "dream_preview"}
+WRITE_TOOLS = {"feed_memory", "dream_preview", "dream_apply"}
 client = TestClient(app)
 
 
@@ -84,7 +86,7 @@ def test_write_enabled_flag_parsing(monkeypatch, value, expected):
 
 
 def test_tools_count_switch_off_and_on(monkeypatch):
-    """开关关五件、开关开七件；默认（模块级 server）在未设开关时只有只读五件。"""
+    """开关关五件、开关开八件；默认（模块级 server）在未设开关时只有只读五件。"""
     monkeypatch.delenv("MEMLAYERS_MCP_WRITE", raising=False)
     assert _list_names(create_server()) == READ_TOOLS
     assert _list_names(mcp_server.server) == READ_TOOLS
@@ -113,6 +115,13 @@ def test_write_tool_descriptions_state_scope_and_rules(monkeypatch):
     preview_desc = tools["dream_preview"].description or ""
     for kw in ("只读", "不落盘", "fingerprint", "verified"):
         assert kw in preview_desc, kw
+    apply_desc = tools["dream_apply"].description or ""
+    for kw in ("dream_preview", "fingerprint", "expected", "409", "沙盒", "源 vault 只读"):
+        assert kw in apply_desc, kw
+    # dream_apply 两个参数均可选（expected / ids），字段名与 REST 一致
+    apply_props = tools["dream_apply"].input_schema["properties"]
+    assert set(apply_props) == {"expected", "ids"}
+    assert tools["dream_apply"].input_schema.get("required", []) == []
     # feed_memory 默认写入（apply 默认 true），参数名 text 必填
     props = tools["feed_memory"].input_schema["properties"]
     assert props["apply"]["default"] is True
@@ -144,7 +153,7 @@ def _stdio_names(extra_env: dict, sandbox: Path) -> set[str]:
 
 
 def test_stdio_subprocess_respects_write_switch(tmp_path):
-    """真实 stdio 子进程：未设/设 0 仍是只读五件；MEMLAYERS_MCP_WRITE=1 为七件。"""
+    """真实 stdio 子进程：未设/设 0 仍是只读五件；MEMLAYERS_MCP_WRITE=1 为八件。"""
     assert _stdio_names({}, tmp_path / "vault_a") == READ_TOOLS
     assert _stdio_names({"MEMLAYERS_MCP_WRITE": "0"}, tmp_path / "vault_b") == READ_TOOLS
     assert _stdio_names({"MEMLAYERS_MCP_WRITE": "1"}, tmp_path / "vault_c") == READ_TOOLS | WRITE_TOOLS
@@ -365,3 +374,142 @@ def test_apply_with_matching_fingerprint_succeeds():
     # 旧指纹再 apply：409 拒绝（冲突已消失）
     r2 = client.post("/dream/apply", json={"expected": fp})
     assert r2.status_code == 409
+
+
+# ---------- 6. MCP dream_apply：与 REST 同锁同重检、只写沙盒副本 ----------
+
+
+def test_dream_apply_mcp_preview_then_apply_rewrites_sandbox_only():
+    """preview → 取 fingerprint → dream_apply(expected=指纹) 命中：正常改写沙盒，源 vault 不变。"""
+    client.post("/sandbox/reset")
+    before_src = _snapshot(SAMPLE_VAULT)
+    srv = create_server(True)
+
+    is_error, preview = _call(srv, "dream_preview", {})
+    assert is_error is False and preview["conflict"] is True
+    fp = preview["fingerprint"]
+
+    is_error, data = _call(srv, "dream_apply", {"expected": fp})
+    assert is_error is False
+    assert data["applied"] is True
+    assert data["fingerprint"] == fp
+    assert data["receipt"]["changed_paths"] == [OLD_ID]
+    assert data["receipt"]["changed_count"] == 1
+    kernel = (_sandbox() / OLD_ID).read_text(encoding="utf-8")
+    assert "11434" not in kernel and "8080" in kernel
+    # 只写沙盒：源 vault 逐字节不变
+    assert _snapshot(SAMPLE_VAULT) == before_src
+
+    # 冲突已消解：再次预览无冲突；拿旧指纹再 apply 被拒且不改写
+    is_error, again = _call(srv, "dream_preview", {})
+    assert is_error is False and again["conflict"] is False
+    assert mcp_server.run_dream_apply is api.run_dream_apply
+
+
+def test_dream_apply_mcp_rejects_stale_fingerprint_zero_writes():
+    """expected 与当前状态不符（预览后人工改过文件）→ 报错拒绝且零改写。"""
+    client.post("/sandbox/reset")
+    srv = create_server(True)
+    _, preview = _call(srv, "dream_preview", {})
+    fp = preview["fingerprint"]
+
+    kernel = _sandbox() / OLD_ID
+    kernel.write_bytes(kernel.read_bytes().replace("11434".encode(), "8080".encode()))
+    after_edit = _snapshot(_sandbox())
+
+    is_error, data = _call(srv, "dream_apply", {"expected": fp})
+    assert is_error is True
+    text = str(data)
+    assert "预览后状态已变更" in text and "未改写任何文件" in text
+    assert "当前无待归并冲突" in text and "fingerprint" in text
+    assert _snapshot(_sandbox()) == after_edit
+
+
+def test_dream_apply_mcp_rejects_new_conflict_with_explicit_ids():
+    """显式 ids 预览为空方案，之后新增冲突 → 旧指纹 apply 被拒且零改写。"""
+    client.post("/sandbox/reset")
+    srv = create_server(True)
+    pair = [OLD_ID, "kernel/user.md"]
+    is_error, preview = _call(srv, "dream_preview", {"ids": pair})
+    assert is_error is False and preview["conflict"] is False
+    fp = preview["fingerprint"]
+
+    user_md = _sandbox() / "kernel/user.md"
+    user_md.write_bytes(user_md.read_bytes() + "- 本地模型服务端口 9090。\r\n".encode())
+    before_box = _snapshot(_sandbox())
+
+    is_error, data = _call(srv, "dream_apply", {"ids": pair, "expected": fp})
+    assert is_error is True
+    assert "预览后状态已变更" in str(data)
+    assert "当前待归并冲突 1 条" in str(data)
+    assert _snapshot(_sandbox()) == before_box
+
+
+def test_dream_apply_mcp_omitted_expected_compat_path():
+    """省略 expected：按当前最新方案应用（兼容路径），仍只写沙盒副本。"""
+    client.post("/sandbox/reset")
+    before_src = _snapshot(SAMPLE_VAULT)
+    srv = create_server(True)
+
+    is_error, data = _call(srv, "dream_apply", {})
+    assert is_error is False
+    assert data["applied"] is True
+    assert data["receipt"]["changed_paths"] == [OLD_ID]
+    kernel = (_sandbox() / OLD_ID).read_text(encoding="utf-8")
+    assert "11434" not in kernel and "8080" in kernel
+    assert _snapshot(SAMPLE_VAULT) == before_src
+
+
+def test_dream_apply_mcp_matches_rest_fields_and_bytes():
+    """同参数（preview 指纹 + apply）下，MCP 与 REST 返回逐字段一致、落盘字节一致。"""
+    srv = create_server(True)
+
+    client.post("/sandbox/reset")
+    fp = client.post("/dream/preview", json={}).json()["fingerprint"]
+    is_error, mcp_data = _call(srv, "dream_apply", {"expected": fp})
+    assert is_error is False
+    mcp_bytes = (_sandbox() / OLD_ID).read_bytes()
+
+    client.post("/sandbox/reset")
+    fp2 = client.post("/dream/preview", json={}).json()["fingerprint"]
+    assert fp2 == fp
+    rest_resp = client.post("/dream/apply", json={"expected": fp2})
+    assert rest_resp.status_code == 200
+    assert mcp_data == rest_resp.json()
+    assert (_sandbox() / OLD_ID).read_bytes() == mcp_bytes
+
+
+def test_dream_apply_mcp_blocks_while_write_lock_held():
+    """与 REST 共用同一把写锁：持锁期间 MCP dream_apply 阻塞、不改写；释放后成功。"""
+    client.post("/sandbox/reset")
+    srv = create_server(True)
+    _, preview = _call(srv, "dream_preview", {})
+    fp = preview["fingerprint"]
+    before = _snapshot(_sandbox())
+    done = threading.Event()
+    holder: dict = {}
+
+    def worker():
+        try:
+            holder["result"] = _call(srv, "dream_apply", {"expected": fp})
+        finally:
+            done.set()
+
+    with write_lock.WRITE_LOCK:
+        t = threading.Thread(target=worker)
+        t.start()
+        assert not done.wait(0.5), "持锁期间 MCP dream_apply 不应完成"
+        assert _snapshot(_sandbox()) == before
+    t.join(timeout=15)
+    assert done.is_set()
+    is_error, data = holder["result"]
+    assert is_error is False and data["applied"] is True
+
+
+def test_dream_apply_mcp_param_errors():
+    """参数错误与 REST 同口径：ids 非两条 / 条目不存在都返回工具错误。"""
+    srv = create_server(True)
+    is_error, data = _call(srv, "dream_apply", {"ids": [OLD_ID]})
+    assert is_error is True and "两条" in str(data)
+    is_error, data = _call(srv, "dream_apply", {"ids": [OLD_ID, "nope/missing.md"]})
+    assert is_error is True and "记忆不存在" in str(data)
