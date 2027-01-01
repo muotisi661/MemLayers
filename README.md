@@ -4,7 +4,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-当前版本 **v0.4.0** · 309 项测试全绿 · MIT。
+当前版本 **v0.5.0** · 309 项测试全绿 · MIT。
 
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md)
 
