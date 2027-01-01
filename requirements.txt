@@ -2,7 +2,7 @@
 # 第一期 API 与测试
 fastapi==0.169.1
 uvicorn==0.58.0
-httpx==0.29.0
+httpx2==2.18.4
 # M6 段1 检索层：BAAI/bge-small-zh-v1.5 经 FastEmbed（ONNX CPU，无 PyTorch）
 fastembed==0.10.1
 # sqlite-vec 仍为 pre-v1，锁死版本避免索引格式变动

@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
+import httpx2
 
 from .embedding import Embedder
 from .search import search_index
@@ -80,7 +80,7 @@ def chat_completion(
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     temperature: float = 0.0,
-    client: httpx.Client | None = None,
+    client: httpx2.Client | None = None,
 ) -> str:
     """调用 OpenAI 兼容 chat completions，返回助手文本；失败抛异常由调用方降级。"""
     payload = {
@@ -95,7 +95,7 @@ def chat_completion(
         headers["Authorization"] = f"Bearer {cfg.api_key}"
     url = chat_endpoint(cfg.base_url)
     if client is None:
-        with httpx.Client(timeout=cfg.timeout) as own:
+        with httpx2.Client(timeout=cfg.timeout) as own:
             resp = own.post(url, json=payload, headers=headers)
     else:
         resp = client.post(url, json=payload, headers=headers)
