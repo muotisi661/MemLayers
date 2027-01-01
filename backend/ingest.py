@@ -33,7 +33,7 @@ from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
-from . import embedding
+from . import __version__, embedding
 from .answer import chat_completion, llm_config_from_env
 from .dream import _keywords, ports_of
 from .indexer import index_path, rebuild_index
@@ -54,7 +54,7 @@ SIMILAR_MIN_SCORE = LOW_CONFIDENCE_HYBRID_MIN_SCORE
 TOPIC_OVERLAP_MIN = 2
 
 _TASK_ID_RE = re.compile(r"^ing-[0-9a-f]{12}$")
-_USER_AGENT = "MemLayers-Ingest/0.3 (+https://github.com/muotisi661/MemLayers)"
+_USER_AGENT = f"MemLayers-Ingest/{__version__} (+https://github.com/muotisi661/MemLayers)"
 
 # 降级建议文案（抓取失败时随错误一起返回，不静默）
 _HINT_TEXT_ONLY = "可改用 text 模式直接粘贴正文，或稍后重试"

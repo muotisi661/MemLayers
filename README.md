@@ -4,6 +4,8 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
+当前版本 **v0.4.0** · 263 项测试全绿 · MIT。
+
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md)
 
 大多数 AI 助手的「记忆」只是一段不断变长的聊天记录。MemLayers 把记忆当成需要治理的资产：
@@ -299,7 +301,7 @@ pip install -e ".[media]"          # 等价于 pip install -r requirements-media
 
 ## M15 摄入待审：前端待审区 + CLI + MCP ingest 工具
 
-摄入仍是「先审后入」：建任务 → `pending` 待审 → 人工 `approve` 才落沙盒（`discard` 只改状态）。M15 给这条流水线补上三处入口，口径与 REST 完全一致；不发版（攒版，版本号仍 `0.3.0`）。
+摄入仍是「先审后入」：建任务 → `pending` 待审 → 人工 `approve` 才落沙盒（`discard` 只改状态）。M15 给这条流水线补上三处入口，口径与 REST 完全一致。
 
 ### 前端待审区
 
@@ -345,7 +347,7 @@ python -m backend.ingest_cli add "<url 或 文本>" [--title 标题]   # http(s)
 2. 人工审核（前端待审卡片 / CLI `show` / MCP `list_pending` 看待审）；
 3. 人工批准（前端「确认入库」/ CLI `approve` / REST `POST /ingest/{id}/approve`）才在写锁内走 `run_feed(apply=True)` 写沙盒副本；`discard` 只改状态；`failed` 任务 409 拒绝 approve/discard，保留错误码与降级提示可查。
 
-## MCP 接入（stdio；v0.3.0 只读，写工具默认关闭）
+## MCP 接入（stdio；默认只读，写工具默认关闭）
 
 MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；写工具（M12 的 `feed_memory` / `dream_preview` / `dream_apply`，M15 的 `ingest_url` / `list_pending`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
 

@@ -2,11 +2,22 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## 未发布 — M15 摄入待审（前端待审区 + CLI + MCP ingest 工具，2027-01-01）
+## v0.4.0 — 写工具 + 内容摄入流水线（2027-01-01）
 
-给 M13/M14 的摄入后端补上三个审核入口：网页面板、CLI、MCP（仅写开关开时注册），三处口径与现有 `/ingest*` API 完全一致——建任务只进 `pending`，人工 `approve` 才落沙盒，**批准权始终留给人**。不发版（攒版等维护者拍板版本号，版本号仍 `0.3.0`），不改摄入后端语义。
+本版把 MCP 写工具（M12）与第三期内容摄入流水线（M13 摄入后端 + M14 音视频 + M15 摄入待审）一起收口：写工具默认关闭、写路径共用一把进程内锁、dream apply 前重检；摄入覆盖文本/网页/音视频（yt-dlp + 本地 faster-whisper），先审后入，前端待审区 / CLI / MCP 三处入口口径一致，**批准权始终留给人**。
 
-### 新增
+### 已知限制
+
+- **抖音链接需 Cookie**：链接直投常被 Cookie 墙拦下（`cookies_required`），本版不抓 cookie、不自动登录、不做反爬对抗，请走降级路径手动投喂（`text` 或 `media_file`）；
+- **ASR CPU 约 1× 实时**：本地 faster-whisper `large-v3` 默认 CPU `int8`（6GB 显存放不下），长音频同步耗时长（实测 235s 音频 ≈ 227.7s）；
+- **approve 不暴露给 MCP**：MCP 只有 `ingest_url` / `list_pending`，批准入库必须由人在网页面板、REST 或 CLI 确认；
+- **dream 只认端口**：冲突检测仅识别「同主题不同端口值」，其他类型的冲突不自动改写。
+
+### M15 摄入待审：前端待审区 + CLI + MCP ingest 工具
+
+给 M13/M14 的摄入后端补上三个审核入口：网页面板、CLI、MCP（仅写开关开时注册），三处口径与现有 `/ingest*` API 完全一致——建任务只进 `pending`，人工 `approve` 才落沙盒，**批准权始终留给人**。不改摄入后端语义。
+
+#### 新增
 
 - **前端待审区**（`frontend/index.html`）：页面「投喂判定」下方新增「摄入待审」玻璃面板，沿用液态玻璃 token 与现有 `authFetch`/401 令牌弹窗。`GET /ingest` 取列表 + 逐条 `GET /ingest/{id}` 取详情，待审卡片展示标题、候选要点、来源、mode 徽标（`llm`/`extractive` + `degrade_reason`）、建议层级、相似与冲突标注（`precheck.similar` 路径+分数、`conflicts` 说明）、阶段耗时（`stages[]`）；「确认入库」调 `POST /ingest/{id}/approve` 并在成功后刷新四层板/条目表/保鲜计数，「丢弃」调 `POST /ingest/{id}/discard`。空态明确提示；`failed` 任务不隐藏，红色卡片展示错误码、失败阶段、原因与降级提示（`error.code/stage/message/hint`）及已耗阶段。390px 单列不溢出（卡片头部纵向排布、按钮平分、长 URL/路径 `overflow-wrap: anywhere`）。
 - **CLI**（`backend/ingest_cli.py`，`python -m backend.ingest_cli`）：直连后端逻辑、不经 HTTP——`add <url|text> [--title]` 复用 `app.post_ingest`（`http(s)://` 开头按 url，其余按 text）、`list [--status pending|approved|discarded|failed|all]`（默认 pending）、`show <id>`（要点/来源/预检相似冲突明细/阶段耗时/failed 错误码+降级提示/审批与丢弃回执）、`approve <id>` 复用 `app.approve_ingest`、`discard <id>` 复用新抽出的 `app.discard_ingest`（REST 路由同函数，语义不变）。中文简洁输出，退出码 0 成功 / 1 失败；错误文案与 REST 同口径（404/400/409、抓取失败带错误码与降级建议）。
@@ -15,11 +26,11 @@
 - **实测**（2027-01-01，真实 uvicorn + 390px 视口浏览器）：文本摄入 2 条 pending + 音视频 404 链接 1 条 failed（`not_found` + 降级提示）在 390px 视口下渲染 3 张卡片、`scrollWidth == innerWidth == 390`、无任何元素横向溢出；点「确认入库」→ `已确认入库：memory/facts/e2e-待审一-待确认.md（仅沙盒副本）`，卡片移除、记忆总数 12→13；点「丢弃」→ 状态 `discarded`、未写入记忆库；移除失败任务后点「刷新待审」→ 空态可见；CLI 实测 `add → show（5 相似 / 2 冲突只标注）→ approve（写入 memory/facts/cli-实测条目.md）→ 再次 approve 409 退出码 1 → discard → list 空` 全链路符合口径。
 - **文档**：README 新增「M15 摄入待审：前端待审区 + CLI + MCP ingest 工具」一节（前端/CLI/工具用法与三处一致的批准口径），MCP「写工具」一节补 `ingest_url` / `list_pending` 两行与计数（八件→十件）；落地页测试数同步为 263。
 
-## 未发布 — M14 音视频段（yt-dlp 下载 + 本地 ASR 转录 + 降级三档）
+### M14 音视频段：yt-dlp 下载 + 本地 ASR 转录 + 降级三档
 
-给摄入流水线接上音视频素材：`POST /ingest {url}` 遇到音视频链接自动走「yt-dlp 下载 → ffmpeg 抽音频 → 本地 faster-whisper 转录（带时间戳）→ 现有提炼/预检/待审」，抓不到就明确报错并保留 failed 任务、提示手动投喂。不发版（M15 前端/CLI 与本段一起攒版，版本号仍为 `0.3.0`）。
+给摄入流水线接上音视频素材：`POST /ingest {url}` 遇到音视频链接自动走「yt-dlp 下载 → ffmpeg 抽音频 → 本地 faster-whisper 转录（带时间戳）→ 现有提炼/预检/待审」，抓不到就明确报错并保留 failed 任务、提示手动投喂。
 
-### 新增
+#### 新增
 
 - **音视频媒体流水线（`backend/media.py`）**：yt-dlp 锁 `2026.12.12` + faster-whisper 锁 `1.2.1` + `av` 锁 `16.1.0`，放进可选依赖组 `[project.optional-dependencies].media`（另附 `requirements-media.txt`），不污染核心依赖；未安装时明确报缺依赖并给安装命令。HTTP 响应为 `audio/*`/`video/*` 或 URL 命中媒体后缀/视频站点（douyin/youtube/bilibili/…）都路由到媒体链路，ffmpeg 抽 16kHz 单声道 WAV。
 - **ASR 档位与时间戳**：本地 faster-whisper 默认 `large-v3`（官方 HF `Systran/faster-whisper-large-v3`，锁 revision `edaa852ec7e145841d8ffdb056a99866b5f0a478`），设备默认 `cpu` + `int8`（6GB 显存放不下大模型；`MEMLAYERS_ASR_DEVICE`/`MEMLAYERS_ASR_COMPUTE_TYPE`/`MEMLAYERS_ASR_MODEL`/`MEMLAYERS_ASR_LANGUAGE`/`MEMLAYERS_ASR_CPU_THREADS`/`MEMLAYERS_ASR_DOWNLOAD_ROOT` 可覆盖）；转录写 `transcript.txt`（`[mm:ss.s -> mm:ss.s] 文本`）与 `transcript.json`（全量 segments），只落 `.sandbox/ingest/media/<task_id>/`，不进源 vault；素材超 2 万字符截断进提炼。
@@ -33,11 +44,11 @@
 - **真实收**：验收素材（维护者提供的抖音技术视频，235.0s 音频）链接直投被抖音 Cookie 墙拦下→`422 cookies_required` + failed 任务；素材音频走全链：yt-dlp 下载 0.9s、ffmpeg 0.3s、`large-v3` CPU `int8` 转写 227.7s（≈1.03× 实时，137 段 / 1363 字 / 语言置信度 0.9986）、refine 13.7s（本地 LLM 返回非 JSON 按既有口径摘录式降级）、预检 0.5s（4 相似 / 2 冲突只标注），候选进 `pending` 未落盘。素材与转录不进仓库。
 - **文档**：README 新增「M14 音视频段」口径与实测、环境变量 8 项、接口一览同步；落地页测试数更新为 246。依赖踩坑：faster-whisper 1.2.1 调 `av.open(metadata_errors=...)`，PyAV 19 已移除该参数，`av` 锁 `16.1.0`。
 
-## 未发布 — M13 摄入后端段1（任务模型 + 文本/网页摄入 + 提炼 + 预检 + 待审 API）
+### M13 摄入后端段1：任务模型 + 文本/网页摄入 + 提炼 + 预检 + 待审 API
 
-为第三期内容摄入流水线补上"feed 上游"：先审后入、默认不落盘、去重冲突预检、抓取失败不静默。不发版（M12 写工具与本段一起攒版，版本号仍为 `0.3.0`）。
+为第三期内容摄入流水线补上"feed 上游"：先审后入、默认不落盘、去重冲突预检、抓取失败不静默。
 
-### 新增
+#### 新增
 
 - **摄入任务模型**（`backend/ingest.py` + `backend/app.py`）：`POST /ingest {url|text, title?}` 建任务（同步完成抓取/提炼/预检，`execution: "sync"` 预留 `async`）、`GET /ingest/{id}`、`GET /ingest?status=pending`、`POST /ingest/{id}/approve`（写锁内走现有 `run_feed(apply=True)` 落沙盒）、`POST /ingest/{id}/discard`。任务状态 `pending`/`approved`/`discarded`；任务与候选 JSON 存 `.sandbox/ingest/`（沙盒同级，`MEMLAYERS_INGEST_DIR` 可覆盖），不进 `sample-vault/` 原件；默认不自动落盘。
 - **输入两档**：`text` 直接投喂；`url` 用标准库 `urllib` + `html.parser` 抓网页抽正文（无新依赖，优先 `<article>`/`<main>`、跳过脚本/导航/页脚、按 header→meta→utf-8→gb18030 解码；2MB / 2 万字符上限）。抓取失败返回明确中文错误 + 降级建议：非法协议/非 HTML/音视频（指向 M14）/过大/抽不到正文为 `400`/`422`，HTTP/网络失败为 `502`，不静默。
@@ -47,11 +58,11 @@
 - **测试**：新增 `tests/test_ingest.py` 23 例——建任务/默认不落盘与源 vault 零改动、输入校验、提炼三态（LLM/非法 JSON/调用失败脱敏）、本地合成 HTML 抽正文与五类抓取失败、`similar`+`conflict` 预检标注与无相似/模型不可用降级、approve 落盘与状态机、discard、L0 满 409 保持 pending、写锁阻塞、鉴权与路由细节；全量 **230** 个 pytest 用例通过，`ruff check` 无告警。
 - **文档**：README 新增「M13 摄入后端 curl 实测」一节与环境变量/接口一览/安全说明同步；落地页测试数更新为 230。
 
-## 未发布 — M12 写工具（并发锁 + apply 前重检 + MCP 三件写工具默认关）
+### M12 写工具：并发锁 + apply 前重检 + MCP 三件写工具默认关
 
-为 MCP 开放写工具：写开关默认关闭、写路径共用一把进程内锁、dream apply 前重检，并开放三件写工具（`feed_memory` / `dream_preview` / `dream_apply`）。分两段落地，段2 收口 MCP `dream_apply` 与文档同步。不发版（版本号待维护者拍板，仍为 `0.3.0`），只读五件行为未变。
+为 MCP 开放写工具：写开关默认关闭、写路径共用一把进程内锁、dream apply 前重检，并开放三件写工具（`feed_memory` / `dream_preview` / `dream_apply`）。分两段落地，段2 收口 MCP `dream_apply` 与文档同步。只读五件行为未变。
 
-### 段1：开关、共享写锁、apply 前重检、feed_memory / dream_preview
+#### 段1：开关、共享写锁、apply 前重检、feed_memory / dream_preview
 
 - **写工具开关（默认关）**：`backend/mcp_server.py` 只在 `MEMLAYERS_MCP_WRITE=1` 时注册写工具（未设/`0`/`true` 等一律只读五件）；`create_server(write=?)` 工厂按开关构建，stdio 子进程同样读取该环境变量。README 新增「写工具（默认关闭）」一节，写明写入范围、判定口径与风险边界。
 - **写工具两件**：`feed_memory(text, title=None, apply=True)` 薄封装 `app.run_feed`（与 `POST /feed` 逐字段一致，只写沙盒副本，`apply=false` 只判定，L0 满只给挤掉建议不写）；`dream_preview(ids=None)` 只读预览不改库，返回 `fingerprint`。
@@ -59,7 +70,7 @@
 - **apply 前冲突重检**：`POST /dream/preview` 返回 `fingerprint`（覆盖冲突对、改写方案与受影响文件全文哈希）；`POST /dream/apply` 接受可选 `expected`，在写锁内重跑冲突检测后比对，预览后状态已变（冲突消失/新增/目标文件被改）返回 `409` 并说明当前冲突状态、不改写任何文件；省略 `expected` 按当前最新方案应用（兼容旧调用）。
 - **测试**：新增 `tests/test_m12_write.py`（段1 20 例）：开关两种状态（含真实 stdio 子进程）、`feed_memory` 判定与 REST 一致性及 L0 追加、`dream_preview` 只读与指纹、`WRITE_LOCK` 互斥阻塞、重检 409 拒绝（冲突消失/新增）与命中应用。
 
-### 段2（收口）：MCP dream_apply 工具 + 文档同步
+#### 段2（收口）：MCP dream_apply 工具 + 文档同步
 
 - **MCP `dream_apply(expected=None, ids=None)`**：仅开关开时注册（开关关五件 / 开三件写工具、合计八件），薄封装 `app.run_dream_apply`，与 REST `POST /dream/apply` 同锁同重检、返回逐字段一致，只写沙盒副本（源 vault 只读，`POST /sandbox/reset` 可恢复）。工具描述与 server instructions 写明：必须先 `dream_preview` 拿到 `fingerprint` 并以 `expected` 传入；预览后状态已变会被拒绝（REST 为 `409`）且零改写；省略 `expected` 仅保留兼容路径。参数错误与 REST 同口径（`ValueError` / `HTTPException` 转 `ToolError`）。
 - **测试**：`tests/test_m12_write.py` 补段2 7 例——preview→apply 指纹命中正常改写（只写沙盒、源 vault 不变）、`expected` 不符拒绝零改写（冲突消失/新增两种）、省略 `expected` 兼容路径、与 REST 逐字段及落盘字节一致、持 `WRITE_LOCK` 期间阻塞、参数错误；开关与工具数断言同步为五件/八件、描述断言补 `dream_apply`；全量 **207** 个 pytest 用例通过，`ruff check` 无告警。
@@ -191,7 +202,7 @@
 - **非 loopback 启动闸门**：`MEMLAYERS_HOST` 不是 `127.0.0.1` / `localhost` / `::1` 且未设 `MEMLAYERS_TOKEN` 时，`python -m backend.app` 打印明确错误并以退出码 2 拒绝启动。
 - **测试**：新增 `tests/test_auth.py`（88 个用例全过），覆盖无头 401、对头 200、错头/畸形头 401、`/health` 与静态页豁免、启动闸门函数与 CLI 拒绝启动。
 - **文档**：README 新增「安全说明」（鉴权、启动闸门、token 使用与生成建议）。
-- **提交元数据清理**：重写 Git 历史，把 9 个 commit 的 author/committer 邮箱 `*@qq.com` 替换为 `muotisi661@users.noreply.github.com`（作者名、commit message、文件内容均不变，`HEAD` tree 不变）；tag `v0.1.0` 重打并 force push，Release 同步重建。
+- **提交元数据清理**：重写 Git 历史，把 9 个 commit 的 author/committer 个人邮箱统一替换为 `muotisi661@users.noreply.github.com`（作者名、commit message、文件内容均不变，`HEAD` tree 不变）；tag `v0.1.0` 重打并 force push，Release 同步重建。
 
 ## v0.1.0 — 第一期 · 记忆层可视化
 
