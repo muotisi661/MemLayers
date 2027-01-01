@@ -21,10 +21,11 @@ from fastapi import HTTPException
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from . import __version__
 from . import app as api
 from .app import run_ask, run_search
 
-VERSION = "0.2.0"
+VERSION = __version__
 
 server = MCPServer(
     name="memlayers",

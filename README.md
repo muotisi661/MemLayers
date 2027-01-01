@@ -226,7 +226,7 @@ python -m backend.app
 
 25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19），不在问答层范围。
 
-## MCP 接入（只读，stdio）
+## MCP 接入（只读，stdio，v0.3.0 新增）
 
 MemLayers 提供只读 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端经五件只读工具检索与问答记忆库。**不含写工具、不暴露 resources**，写入仍只走 REST 写接口。
 
@@ -253,6 +253,18 @@ python -m backend.mcp_server
 - **冲突以 `preferred` 为准**：冲突对双命中时两条都保留，`conflict_group` 标记分组、`preferred` 指向 verified 较新者，其余为被取代条目；`ask_memory` 在回答与引用中标注该关系。
 - **`low_confidence` 即拒答**：为真表示库内证据不足，`ask_memory` 确定性拒答「不知道」并附带最接近出处，**不得编造或补全**；`search_memories` 命中带 `low_confidence` 时同样只作线索、不得当作确定结论。
 - 无索引时报明确错误（不是空结果），先建索引再调 `search_memories` / `ask_memory`。
+
+### 真客户端验收（Antigravity，2027-01-01）
+
+维护者本机用 Antigravity 按下面的 stdio 配置挂载 `memlayers`（默认 `sample-vault/`，索引已建），由真客户端发起三题，结果全部符合口径：
+
+| 题目 | 实测结果 |
+|---|---|
+| 冲突题「本地端口到底是 11434 还是 8080？」 | 回答以 `preferred` 条目为准，给出 **8080**，并标注被取代的旧条目 |
+| 无依据题（问样本库没有的字段） | `low_confidence=true`，明确回答「不知道」，不编造 |
+| `freshness_report` | 分布 fresh 7 / aging 2 / stale 2 / missing 1（样本库 12 条，按当天现算） |
+
+> 验收只针对 `sample-vault/` 虚构样本；工具返回的冲突/保鲜/拒答语义与 REST `/search`、`/ask`、`/freshness` 完全一致（见上文「口径」）。
 
 ### Claude Code 配置
 

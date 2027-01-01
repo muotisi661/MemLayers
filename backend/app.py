@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import embedding
+from . import __version__, embedding
 from .answer import answer_question
 from .dream import build_plan, plan_to_dict, snippet_after
 from .indexer import index_path, rebuild_index
@@ -121,7 +121,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="MemLayers API",
-    version="0.2.0",
+    version=__version__,
     description=(
         "分层记忆治理后端：四层概览、条目列表/详情、时间轴保鲜、投喂判定、"
         "dream 归并预览/应用与沙盒副本、M6 混合检索（/index/rebuild 与 /search）"

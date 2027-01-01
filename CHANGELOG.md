@@ -2,6 +2,46 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## v0.3.0 — 只读 MCP server（stdio，2027-01-01）
+
+把前两期的检索、问答、四层概览、条目详情与保鲜报告包成一个只读 MCP server，走 stdio 挂进 Claude Code、Cursor 等 MCP 客户端，让外部 agent 直接查这座分层记忆库；语义（冲突以 `preferred` 为准、`low_confidence` 明确说不知道、`stale` 标注可能过期）原样穿透，不二次加工。
+
+### 新增
+
+- **只读 MCP server**（`backend/mcp_server.py`，官方 Python SDK `mcp==2.4.1`，stdio 传输）：五件只读工具 `search_memories` / `ask_memory` / `list_layers` / `get_memory` / `freshness_report`，直接薄封装现有后端函数（`run_search` / `run_ask` / `get_layers` / `get_memory` / `get_freshness`），返回字段与对应 REST 接口逐项一致，不复制业务逻辑。
+- **stdio 入口**：`python -m backend.mcp_server`；协议消息只走 stdout，日志走 stderr（无启动横幅、无 `print`）；配置沿用 `MEMLAYERS_VAULT` / `MEMLAYERS_SANDBOX_DIR` / `MEMLAYERS_INDEX_PATH` / `MEMLAYERS_LLM_*` 环境变量，不新增配置文件，默认读 `sample-vault/`。
+- **保鲜与冲突语义穿透**：server `instructions` 与各工具描述写明——冲突对双命中以 `preferred`（verified 较新者）为准；`low_confidence` 为真即库内无足够依据，必须明确回答不知道、不得编造；`stale` 来源标注可能过期；无索引时返回「先建索引」的明确错误而不是空结果。
+- **版本号单一出处**：`backend/__init__.py` 的 `__version__` 同时供 FastAPI `version` 与 MCP server `version` 使用，`pyproject.toml` 同步为 `0.3.0`，由 `tests/test_version.py` 校验一致。
+- **文档**：README 新增「MCP 接入（只读，stdio）」一节（工具一览表、口径、Claude Code / Cursor 配置示例、stdio 说明与真客户端验收记录）；落地页新增「只读 MCP 接入」卡片与版本号、测试数同步。
+- **测试**：新增 `tests/test_mcp.py`（SDK in-memory `Client` 调五件工具，逐项比对 REST 字段、冲突 preferred、无依据拒答、无索引报错、导入无 stdout 输出，另含真实 stdio 子进程握手）与 `tests/test_version.py`；全量 **180** 个 pytest 用例通过，CI 跑 ruff + pytest。
+
+### 真客户端验收（M11）
+
+在维护者本机的 Antigravity 里按 README 的 stdio 配置挂载 `memlayers`（默认 `sample-vault/`，索引已建），由真客户端发起三题，全部符合口径：
+
+| 题目 | 结果 |
+|---|---|
+| 冲突题「本地端口到底是 11434 还是 8080？」 | 回答以 `preferred` 条目为准，给出 **8080**，并标注被取代的旧条目 |
+| 无依据题（问样本库没有的字段） | `low_confidence=true`，明确回答「不知道」，不编造 |
+| `freshness_report` | 分布返回 fresh 7 / aging 2 / stale 2 / missing 1（样本库 12 条，按当天现算） |
+
+### 已知限制（backlog）
+
+- **只读**：写工具未开放，MCP 侧不能投喂、归并、重置沙盒（写入仍只走 REST `/feed`、`/dream/*`、`/sandbox/reset`）。
+- **MCP resources 未做**：客户端只能调工具，看不到资源列表或订阅。
+- **检索/问答依赖已建索引**：MCP 不提供建索引工具，仍需先用 `python -m backend.app` 调一次 `POST /index/rebuild`（或把 `MEMLAYERS_INDEX_PATH` 指向已有索引）。
+- **dream 冲突检测 v1 只认端口**：自动检测冲突对目前仅识别端口取值冲突，未覆盖时间、名称、路径等其他类型。
+- **`dream/apply` 无并发锁**：同一沙盒并发 apply 无互斥保护，适合单人本地演示。
+- **摘录式降级不生成回答**：未配置 `MEMLAYERS_LLM_*` 或 LLM 调用失败时 `ask_memory` 只返回 top-k 片段与出处。
+- **`httpx` 弃用警告待迁移**：测试仍报 Starlette TestClient 的 `httpx` 弃用警告，仅告警不影响用例。
+- **第三期（内容摄入流水线）尚未开始**。
+
+### 开发过程明细（M10–M11）
+
+- **M10 段1**（`feat(m10)`）：`backend/mcp_server.py` 五件只读工具 + stdio 入口；`backend/app.py` 把 `run_search` / `run_ask` / `get_layers` / `get_memory` / `get_freshness` 抽成 MCP 与 REST 共用函数；`pyproject.toml` / `requirements.txt` 锁 `mcp==2.4.1`；`tests/test_mcp.py` 首次落地。
+- **M10 段2**（`docs(m10)`）：README 新增「MCP 接入（只读，stdio）」整节（启动命令、环境变量、工具一览、口径、Claude Code / Cursor 配置、stdio 说明），落地页新增 MCP 卡片。
+- **M11 真客户端验收**：Antigravity 以 stdio 挂载 `memlayers`，冲突题、无依据题、保鲜报告三题真调全过（结果见上表）；无代码改动，验收结论写入 README MCP 一节。
+
 ## v0.2.0 — 第二期 · 本地 RAG 问答（2027-01-01）
 
 第二期把记忆层接上检索与问答：在沙盒 vault 上做切分与向量索引，提供混合检索（BM25 + 向量 RRF 融合）与保鲜感知降权、冲突标注、无依据拒答，并落地 `/ask` 问答接口与前端问答区，全部离线可跑。
