@@ -11,4 +11,6 @@ dependencies = [
     # M6 段1 检索层：ONNX CPU embedding + SQLite 向量扩展（pre-v1，锁版本）
     "fastembed==0.10.1",
     "sqlite-vec==0.1.9",
+    # M10 段1 只读 MCP server（官方 Python SDK 2.x，锁版本）
+    "mcp==2.4.1",
 ]

@@ -563,6 +563,24 @@ def post_index_rebuild() -> dict:
     return result.as_dict()
 
 
+def run_search(q: str, k: int = 5, mode: str = "hybrid") -> dict:
+    """检索核心（REST /search 与 MCP search_memories 共用）：参数校验后调用检索层。"""
+    if not q.strip():
+        raise ValueError("查询文本不能为空")
+    if mode not in ("hybrid", "vector", "keyword"):
+        raise ValueError(f"不支持的检索模式：{mode}（可选 hybrid/vector/keyword）")
+    if not 1 <= k <= 50:
+        raise ValueError("k 必须在 1-50 之间")
+    db = index_path()
+    if not db.is_file():
+        raise ValueError("索引尚未建立，请先 POST /index/rebuild")
+    embedder = None if mode == "keyword" else embedding.make_embedder()
+    try:
+        return search_index(db, q, k=k, mode=mode, embedder=embedder)
+    except (FileNotFoundError, ValueError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @app.get("/search")
 def get_search(
     q: str = Query(..., min_length=1, description="查询文本"),
@@ -572,15 +590,9 @@ def get_search(
     ),
 ) -> dict:
     """三模式检索：返回 chunk 列表（路径、标题链、片段、layer、verified、两路名次、融合分、冲突标注）。"""
-    if not q.strip():
-        raise HTTPException(status_code=400, detail="查询文本不能为空")
-    db = index_path()
-    if not db.is_file():
-        raise HTTPException(status_code=400, detail="索引尚未建立，请先 POST /index/rebuild")
-    embedder = None if mode == "keyword" else embedding.make_embedder()
     try:
-        return search_index(db, q, k=k, mode=mode, embedder=embedder)
-    except (FileNotFoundError, ValueError) as exc:
+        return run_search(q, k=k, mode=mode)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
@@ -591,6 +603,22 @@ class AskRequest(BaseModel):
     k: int = Field(default=5, ge=1, le=20, description="送入回答的检索片段条数（1-20）")
 
 
+def run_ask(q: str, k: int = 5) -> dict:
+    """问答核心（REST /ask 与 MCP ask_memory 共用）：参数校验后调用问答层。"""
+    query = q.strip()
+    if not query:
+        raise ValueError("查询文本不能为空")
+    if not 1 <= k <= 20:
+        raise ValueError("k 必须在 1-20 之间")
+    db = index_path()
+    if not db.is_file():
+        raise ValueError("索引尚未建立，请先 POST /index/rebuild")
+    try:
+        return answer_question(db, query, k=k, embedder=embedding.make_embedder())
+    except (FileNotFoundError, ValueError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
 @app.post("/ask")
 def post_ask(req: AskRequest) -> dict:
     """问答接口：hybrid 检索 + 有依据回答（带引用）；未配置/失败时摘录式降级。
@@ -599,15 +627,9 @@ def post_ask(req: AskRequest) -> dict:
     low_confidence 与 mode（llm / extractive）。low_confidence 时确定性拒答，不调用 LLM。
     LLM 配置走 MEMLAYERS_LLM_BASE_URL / MEMLAYERS_LLM_MODEL / MEMLAYERS_LLM_API_KEY（可选）。
     """
-    query = req.q.strip()
-    if not query:
-        raise HTTPException(status_code=400, detail="查询文本不能为空")
-    db = index_path()
-    if not db.is_file():
-        raise HTTPException(status_code=400, detail="索引尚未建立，请先 POST /index/rebuild")
     try:
-        return answer_question(db, query, k=req.k, embedder=embedding.make_embedder())
-    except (FileNotFoundError, ValueError) as exc:
+        return run_ask(req.q, k=req.k)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

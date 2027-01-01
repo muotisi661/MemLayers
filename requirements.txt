@@ -7,3 +7,5 @@ httpx==0.29.0
 fastembed==0.10.1
 # sqlite-vec 仍为 pre-v1，锁死版本避免索引格式变动
 sqlite-vec==0.1.9
+# M10 段1 只读 MCP server（官方 Python SDK 2.x：MCPServer / Client）
+mcp==2.4.1
