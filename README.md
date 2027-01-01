@@ -118,6 +118,14 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 | `MEMLAYERS_INDEX_PATH` | `.sandbox/index.sqlite` | M6 检索索引单文件 SQLite（落沙盒目录，已 `.gitignore`） |
 | `MEMLAYERS_INGEST_DIR` | `.sandbox/ingest/` | M13 摄入任务与候选 JSON 目录（沙盒同级，不进源 vault，已 `.gitignore`） |
 | `MEMLAYERS_INGEST_TIMEOUT` | `10` | M13 网页抓取超时秒数（`url` 摄入） |
+| `MEMLAYERS_INGEST_INBOX` | `.sandbox/ingest/inbox/` | M14 本地媒体投喂目录（`media_file` 只收此目录内纯文件名） |
+| `MEMLAYERS_ASR_MODEL` | `large-v3` | M14 ASR 模型档位（可填本地模型目录路径）；默认从官方 HF `Systran/faster-whisper-large-v3` 锁 revision 拉取 |
+| `MEMLAYERS_ASR_REVISION` | 按档位锁 commit | 覆盖模型 revision（默认 `large-v3` 锁 `edaa852ec7e145841d8ffdb056a99866b5f0a478`） |
+| `MEMLAYERS_ASR_DEVICE` / `MEMLAYERS_ASR_COMPUTE_TYPE` | `cpu` / `int8` | M14 推理设备与量化（6GB 显存放不下 large-v3 时的默认档；可设 `cuda` + `int8_float16`） |
+| `MEMLAYERS_ASR_LANGUAGE` | `auto` | M14 转写语言（`auto` 自动检测，或 `zh` 等） |
+| `MEMLAYERS_ASR_CPU_THREADS` | `0`（自动） | M14 CPU 线程数 |
+| `MEMLAYERS_ASR_DOWNLOAD_ROOT` | 未设 | M14 模型下载根目录（HF 缓存目录） |
+| `MEMLAYERS_FFMPEG` | PATH 里的 `ffmpeg` | M14 抽音频用的 ffmpeg 可执行文件路径 |
 | `MEMLAYERS_LLM_BASE_URL` | 未设（摘录式降级） | M8 问答 LLM 地址（OpenAI 兼容，如 `http://127.0.0.1:8080/v1`）；与 MODEL 同时设置才启用 |
 | `MEMLAYERS_LLM_MODEL` | 未设（摘录式降级） | M8 问答 LLM 模型名 |
 | `MEMLAYERS_LLM_API_KEY` | 未设（不发鉴权头） | 可选；设置后以 `Authorization: Bearer *** 调用 LLM |
@@ -159,8 +167,8 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `GET /memories?layer=L1` | 条目列表（id/title/tags/verified/freshness） |
 | `GET /memories/{id}` | 条目详情（含 content/path/warnings） |
 | `GET /freshness?at=YYYY-MM-DD` | 时间轴保鲜现算 |
-| `POST /ingest` | M13 摄入建任务（`url`/`text` 二选一，同步抓取/提炼/预检；默认不落盘） |
-| `GET /ingest?status=pending` | 待审任务列表（摘要：模式、相似/冲突计数、落盘路径） |
+| `POST /ingest` | M13+M14 摄入建任务（`url`/`text`/`media_file` 三选一；音视频 URL 走下载→抽音频→ASR 转录→提炼→预检，默认不落盘） |
+| `GET /ingest?status=pending` | 待审任务列表（摘要：模式、相似/冲突计数、落盘路径、媒体 ASR 档位/耗时；`status` 可选 `pending`/`approved`/`discarded`/`failed`） |
 | `GET /ingest/{id}` | 任务详情（候选 `draft` + 预检 `precheck` + 审批/丢弃回执） |
 | `POST /ingest/{id}/approve` | 审核通过：写锁内走 `run_feed` 落沙盒，返回回执 |
 | `POST /ingest/{id}/discard` | 丢弃待审任务（不写记忆库） |
@@ -261,6 +269,33 @@ curl -X POST http://127.0.0.1:8000/ingest/<task-id>/discard
 - 预检：候选与现有库 hybrid 检索比对（索引自动增量刷新），`similar` 给已有相似条目路径 + 分数（阈值沿用 `low_confidence` 的 hybrid 分数阈值 0.054），`conflicts` 标同主题不同端口值候选（复用 dream v1 口径）；**只标注不拦截**，索引/模型不可用时预检降级说明原因，不阻断建任务。
 - 抓取：仅 `http/https` 网页，2MB / 2 万字符上限；失败（非法协议、HTTP 错误、网络、体积、非 HTML/音视频/二进制、抽不到正文）返回明确中文错误与降级建议——音视频指向 M14，其他给 `text` 模式降级提示，不静默。
 - 安全：`/ingest*` 纳入可选 Bearer 鉴权；approve 与 discard 持全局写锁（与 `/feed`、`/dream/apply` 同一把）；未落盘（如 L0 满）返回 `409` 且任务保持 `pending`。
+
+## M14 音视频段（yt-dlp 下载 + 本地 ASR 转录 + 降级三档）
+
+可选依赖（不进核心依赖，未装时音视频链路明确报缺依赖，文本/网页摄入照常）：
+
+```bash
+pip install -e ".[media]"          # 等价于 pip install -r requirements-media.txt
+# 另需系统 PATH 里有 ffmpeg（或用 MEMLAYERS_FFMPEG 指路径）
+# 依赖锁版本：yt-dlp==2026.12.12、faster-whisper==1.2.1、av==16.1.0
+```
+
+- **下载段**：yt-dlp 锁 `2026.12.12`（`pyproject.toml` 的 `[project.optional-dependencies].media` + `requirements-media.txt`）；只走默认参数，**不带 cookie、不自动登录、不做反爬对抗**。
+- **抽音频**：ffmpeg 转 16kHz 单声道 PCM WAV。
+- **ASR**：faster-whisper `1.2.1` 本地推理（`av` 锁 `16.1.0`：faster-whisper 1.2.1 调 `av.open(metadata_errors=...)`，PyAV 19 已移除该参数，不锁会直接 `TypeError`）。默认档 `large-v3`（官方 HF `Systran/faster-whisper-large-v3`，锁 revision `edaa852ec7e145841d8ffdb056a99866b5f0a478`），设备默认 `cpu` + `int8`（6GB 显存放不下 large-v3；`MEMLAYERS_ASR_DEVICE=cuda` + `MEMLAYERS_ASR_COMPUTE_TYPE=int8_float16` 可覆盖，实际档位如实写进任务）。转录带时间戳：`transcript.txt` 每行 `[mm:ss.s -> mm:ss.s] 文本`，`transcript.json` 保留全量 segments。
+- **流程接入**：`POST /ingest {"url": "..."}` 命中音视频（URL 后缀 `.mp4/.m4a/.mp3/…` 或视频站点 douyin/youtube/bilibili/…），或网页响应 `audio/*`/`video/*` 时自动走媒体链路；转录文本进入现有提炼（LLM / 摘录式降级）→ 预检（similar/conflict 只标注）→ 待审 `pending`，**默认不落盘**，`approve` 才写沙盒。
+- **状态与耗时（不假装实时）**：`execution` 仍为 `sync`（同步长耗时如实标注，第一版不做真 async）；`stages[]` 逐阶段记录 `name/status/duration_ms/detail`（`download`/`audio_extract`/`transcribe`/`refine`/`precheck`，本地文件投喂的 `download` 为 `skipped`），任务顶层 `duration_ms` 为总耗时；`media.asr` 记录实际档位与速度（`model`/`model_revision`/`device`/`compute_type`/`language`/`segment_count`/`chars`/`transcribe_s`/`audio_duration_s`/`speed_x_realtime`）。
+- **降级三档**：
+  1. 自动抓取失败（反爬/登录态/链接失效/不支持）→ `422`/`502`，`detail` 为对象：`message`（中文原因）、`task_id`、`stage`、`code`（`cookies_required`/`unsupported_url`/`not_found`/`blocked`/`timeout`/`missing_dependency`…）、`hint`（提示改用 `text` 模式粘贴转录文本，或把文件放进 `.sandbox/ingest/inbox/` 用 `media_file` 投喂）、`stages`；
+  2. 手动投喂：`POST /ingest {"text": "..."}`（M13 已就绪），或 `POST /ingest {"media_file": "文件名"}`（只收 inbox 内纯文件名 + 音视频后缀，拒绝路径穿越，跳过下载直接抽音频转写）；
+  3. 失败留档：媒体链路失败落一条 `status=failed` 任务（`error.stage/code/message/hint` + 已执行阶段耗时），`GET /ingest?status=failed` 可查，**不静默丢弃**；`approve`/`discard` 对 failed 返回 `409`。
+- **沙盒与安全**：媒体文件、16k wav、`transcript.txt/json` 只落 `.sandbox/ingest/media/<task_id>/`（`MEMLAYERS_INGEST_DIR` 覆盖后仍在该 ingest 目录内），不进源 vault；`/ingest*` 纳入可选 Bearer 鉴权不变（`MEMLAYERS_TOKEN`）；错误详情脱敏（URL 查询串/签名、密钥不回显）。
+
+实测（2027-01-01，Windows + RTX 4050 Laptop 6GB + 16 线程 CPU；验收素材为维护者提供的抖音技术视频，时长 235.0s、音频 1,439,618 字节）：
+
+- 链接直投 yt-dlp：抖音要求新鲜 Cookie（`Fresh cookies (not necessarily logged in) are needed`）→ `422` + `cookies_required` + failed 任务（`download failed 1563ms`），不做反爬对抗，`hint` 指向 `text`/`media_file`；
+- 素材音频走全链（真实 yt-dlp 下载 0.9s → ffmpeg 抽音频 0.3s → faster-whisper `large-v3` CPU `int8` 转写 227.7s / 235.0s ≈ **1.03× 实时**，137 段、1363 字、语言置信度 0.9986 → refine 13.7s（本地 LLM 返回非 JSON，按既有口径摘录式降级）→ 预检 0.5s，4 相似 / 2 冲突只标注不拦截）：任务 `pending` 只进待审，未落盘。
+- 模型权重来源官方 HF `Systran/faster-whisper-large-v3` 锁定 revision；本机因 HF Hub 客户端断流改为按同 revision 用 curl 预取到本地模型目录，用 `MEMLAYERS_ASR_MODEL=<本地目录>` 指过去（默认未设该变量时从 HF 拉同 revision）。
 
 ## MCP 接入（stdio；v0.3.0 只读，写工具默认关闭）
 

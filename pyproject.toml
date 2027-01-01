@@ -14,3 +14,12 @@ dependencies = [
     # M10 段1 只读 MCP server（官方 Python SDK 2.x，锁版本）
     "mcp==2.4.1",
 ]
+
+[project.optional-dependencies]
+# M14 音视频摄入（可选依赖组，不污染核心依赖）：yt-dlp 下载 + faster-whisper 本地转录
+# av 锁 16.1.0：faster-whisper 1.2.1 调 av.open(metadata_errors=...)，PyAV 19 已移除该参数
+media = [
+    "yt-dlp==2026.12.12",
+    "faster-whisper==1.2.1",
+    "av==16.1.0",
+]

@@ -2,6 +2,24 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — M14 音视频段（yt-dlp 下载 + 本地 ASR 转录 + 降级三档）
+
+给摄入流水线接上音视频素材：`POST /ingest {url}` 遇到音视频链接自动走「yt-dlp 下载 → ffmpeg 抽音频 → 本地 faster-whisper 转录（带时间戳）→ 现有提炼/预检/待审」，抓不到就明确报错并保留 failed 任务、提示手动投喂。不发版（M15 前端/CLI 与本段一起攒版，版本号仍为 `0.3.0`）。
+
+### 新增
+
+- **音视频媒体流水线（`backend/media.py`）**：yt-dlp 锁 `2026.12.12` + faster-whisper 锁 `1.2.1` + `av` 锁 `16.1.0`，放进可选依赖组 `[project.optional-dependencies].media`（另附 `requirements-media.txt`），不污染核心依赖；未安装时明确报缺依赖并给安装命令。HTTP 响应为 `audio/*`/`video/*` 或 URL 命中媒体后缀/视频站点（douyin/youtube/bilibili/…）都路由到媒体链路，ffmpeg 抽 16kHz 单声道 WAV。
+- **ASR 档位与时间戳**：本地 faster-whisper 默认 `large-v3`（官方 HF `Systran/faster-whisper-large-v3`，锁 revision `edaa852ec7e145841d8ffdb056a99866b5f0a478`），设备默认 `cpu` + `int8`（6GB 显存放不下大模型；`MEMLAYERS_ASR_DEVICE`/`MEMLAYERS_ASR_COMPUTE_TYPE`/`MEMLAYERS_ASR_MODEL`/`MEMLAYERS_ASR_LANGUAGE`/`MEMLAYERS_ASR_CPU_THREADS`/`MEMLAYERS_ASR_DOWNLOAD_ROOT` 可覆盖）；转录写 `transcript.txt`（`[mm:ss.s -> mm:ss.s] 文本`）与 `transcript.json`（全量 segments），只落 `.sandbox/ingest/media/<task_id>/`，不进源 vault；素材超 2 万字符截断进提炼。
+- **任务状态如实（不假装实时）**：`execution` 仍为 `sync`；新增 `stages[]` 逐阶段 `name/status/duration_ms/detail`（download/audio_extract/transcribe/refine/precheck）、任务顶层 `duration_ms`、`media` 块（下载元数据/音频参数/ASR 实际档位与 `transcribe_s`、`speed_x_realtime`、段数、字数、产物相对路径）；`task_summary` 增加 `asr_model`/`segment_count`/`media_duration_s`/`duration_ms`/`error_stage`/`error_code`。
+- **降级三档**：
+  1. 自动抓取失败（反爬/登录态/链接失效/不支持/超时）→ 明确中文错误 + `code` + `hint`，`detail` 为对象带回 `task_id`/`stage`/`stages`；
+  2. 手动投喂：新增 `POST /ingest {"media_file": "文件名"}`（`MEMLAYERS_INGEST_INBOX`，默认 `.sandbox/ingest/inbox/`，只收纯文件名 + 音视频后缀、拒绝路径穿越，跳过下载直接抽音频转写）；`text` 模式沿用；
+  3. 失败留档：媒体链路失败落 `status=failed` 任务（`error.stage/code/message/hint` + 已执行阶段耗时），`GET /ingest?status=failed` 可查，不静默丢弃；`approve`/`discard` 对 failed 返回 `409`；不抓 cookie、不自动登录、不做反爬对抗。
+- **安全**：媒体/转录产物只在 ingest 沙盒目录；`/ingest*` 鉴权口径不变（可选 Bearer）；错误详情脱敏 URL 查询串/签名与密钥。
+- **测试**：新增 `tests/test_media.py` 16 例——媒体 URL 识别、`audio/*` 响应路由、全链替身跑通（阶段耗时/时间戳落盘/待审不落盘/approve 才写沙盒/源 vault 零改动）、LLM 提炼收到转录文本、下载失败/ASR 失败/缺依赖/空转录各自留 failed 任务与提示、`media_file` inbox 校验与路径穿越拒绝、时间戳与截断、ASR 参数透传、真实 ffmpeg 抽 16k 单声道（合成 wav fixture，无 ffmpeg 时跳过）、鉴权；更新 `tests/test_ingest.py` 音视频响应用例（转媒体链路留 failed 任务）；全量 **246** 个 pytest 用例通过，`ruff check .` 无告警。
+- **真实收**：验收素材（维护者提供的抖音技术视频，235.0s 音频）链接直投被抖音 Cookie 墙拦下→`422 cookies_required` + failed 任务；素材音频走全链：yt-dlp 下载 0.9s、ffmpeg 0.3s、`large-v3` CPU `int8` 转写 227.7s（≈1.03× 实时，137 段 / 1363 字 / 语言置信度 0.9986）、refine 13.7s（本地 LLM 返回非 JSON 按既有口径摘录式降级）、预检 0.5s（4 相似 / 2 冲突只标注），候选进 `pending` 未落盘。素材与转录不进仓库。
+- **文档**：README 新增「M14 音视频段」口径与实测、环境变量 8 项、接口一览同步；落地页测试数更新为 246。依赖踩坑：faster-whisper 1.2.1 调 `av.open(metadata_errors=...)`，PyAV 19 已移除该参数，`av` 锁 `16.1.0`。
+
 ## 未发布 — M13 摄入后端段1（任务模型 + 文本/网页摄入 + 提炼 + 预检 + 待审 API）
 
 为第三期内容摄入流水线补上"feed 上游"：先审后入、默认不落盘、去重冲突预检、抓取失败不静默。不发版（M12 写工具与本段一起攒版，版本号仍为 `0.3.0`）。

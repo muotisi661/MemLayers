@@ -388,11 +388,18 @@ def test_url_fetch_failures_are_explicit_with_hints():
         assert r.status_code == 400
         assert "只支持 http/https" in r.json()["detail"]
         assert "text 模式" in r.json()["detail"]
-        # 音视频 → 指向 M14 降级提示
+        # 音视频流：M14 转媒体流水线，失败留 failed 任务（detail 带 task_id/stage/code/hint）
         r = client.post("/ingest", json={"url": f"{base}/audio"})
-        assert r.status_code == 400
-        assert "audio/mpeg" in r.json()["detail"]
-        assert "M14" in r.json()["detail"]
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert isinstance(detail, dict)
+        assert detail["task_id"].startswith("ing-") and detail["status"] == "failed"
+        assert detail["stage"] in ("download", "audio_extract")
+        assert "text 模式" in detail["hint"] and "media_file" in detail["hint"]
+        failed_task = client.get(f"/ingest/{detail['task_id']}").json()
+        assert failed_task["status"] == "failed"
+        assert failed_task["error"]["stage"] == detail["stage"]
+        assert failed_task["stages"] and failed_task["draft"] is None
         # HTTP 404
         r = client.post("/ingest", json={"url": f"{base}/missing"})
         assert r.status_code == 502
@@ -408,8 +415,9 @@ def test_url_fetch_failures_are_explicit_with_hints():
     r = client.post("/ingest", json={"url": f"http://127.0.0.1:{port}/x"})
     assert r.status_code == 502
     assert "抓取失败" in r.json()["detail"] and "降级建议" in r.json()["detail"]
-    # 失败不建任务
-    assert client.get("/ingest").json()["count"] == 0
+    # 网页侧失败不建任务：只剩上面那条媒体 failed 任务，pending 为 0
+    assert client.get("/ingest", params={"status": "pending"}).json()["count"] == 0
+    assert client.get("/ingest", params={"status": "failed"}).json()["count"] == 1
 
 
 def test_extract_html_prefers_article_over_body_noise():

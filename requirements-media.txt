@@ -1,0 +1,12 @@
+# M14 音视频摄入可选依赖（与 pyproject.toml [project.optional-dependencies].media 保持一致）
+# 不进核心依赖：不装也能用 text/url 摄入，只是音视频链路会明确报缺依赖
+# 安装：pip install -r requirements-media.txt  或  pip install -e ".[media]"
+# 另需系统里有 ffmpeg（PATH 或 MEMLAYERS_FFMPEG 指定路径）
+
+# 下载段：yt-dlp 锁版本
+yt-dlp==2026.12.12
+# ASR 段：faster-whisper（本地 CTranslate2 推理，默认模型 large-v3）
+faster-whisper==1.2.1
+# av 锁 16.1.0：faster-whisper 1.2.1 的音频解码调用 av.open(metadata_errors=...)，
+# PyAV 19 已移除该参数会直接 TypeError；不做这层锁会装到 19.x 跑不起来
+av==16.1.0

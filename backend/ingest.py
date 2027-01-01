@@ -1,18 +1,21 @@
-"""M13 段1 摄入后端核心：任务存储 + 文本/网页摄入 + 提炼 + 预检。
+"""M13+M14 摄入后端核心：任务存储 + 文本/网页/音视频摄入 + 提炼 + 预检。
 
 口径（摄入是 feed 的上游，先审后入）：
-- POST /ingest 建任务时同步完成抓取/提炼/预检并落成 pending 任务，**默认不落盘到记忆库**；
+- POST /ingest 建任务时同步完成抓取/下载/转录/提炼/预检并落成 pending 任务，**默认不落盘到记忆库**；
   只有 approve 才调用 run_feed(apply=True) 写入沙盒副本（见 app.py）；
 - 任务与候选 JSON 存在沙盒同级目录（默认 .sandbox/ingest，可用 MEMLAYERS_INGEST_DIR 覆盖），
-  永不写进源 vault（sample-vault 原件）；
-- 输入两档：text 直接投喂；url 用标准库 urllib + html.parser 抓网页抽正文（不引入新依赖）。
-  抓取失败抛 IngestError，文案含明确原因与降级建议，不静默；
+  永不写进源 vault（sample-vault 原件）；媒体文件与转录产物存 ingest_dir()/media/<task_id>/；
+- 输入三档：text 直接投喂；url 抓网页抽正文（音视频链路由 M14 media 流水线处理）；M14 新增
+  media_file 投喂 inbox 目录里的本地音视频文件。抓取失败抛 IngestError，文案含明确原因与降级建议，不静默；
+- 音视频（M14）：yt-dlp 下载 → ffmpeg 抽 16k 单声道 → 本地 faster-whisper 转录（带时间戳）→
+  转录文本进现有提炼/预检/待审流程；媒体链路失败落 status=failed 任务供查询（不静默丢弃），
+  不假装实时（execution 仍为 sync，stages 如实给每阶段状态与耗时）；
 - 提炼：LLM 走现有 MEMLAYERS_LLM_* 环境变量（复用 answer.llm_config_from_env / chat_completion）；
   未配置、调用失败或返回不可解析时降级为摘录式候选（标题 + 首段 + 来源链接），
   mode=llm|extractive，错误详情不回显密钥；
 - 预检：候选与现有库 hybrid 检索比对，标注 similar（已有相似条目路径 + 分数）与
   conflict（同主题不同端口值，复用 dream v1 口径），只标注不拦截；
-- 任务状态：pending / approved / discarded；execution 字段预留 "sync"（未来 async）。
+- 任务状态：pending / approved / discarded / failed；execution 字段固定 "sync"（未来 async）。
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import html as html_lib
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,8 +59,13 @@ _USER_AGENT = "MemLayers-Ingest/0.3 (+https://github.com/muotisi661/MemLayers)"
 # 降级建议文案（抓取失败时随错误一起返回，不静默）
 _HINT_TEXT_ONLY = "可改用 text 模式直接粘贴正文，或稍后重试"
 _HINT_FETCH = "检查链接是否可访问/网络是否通，或改用 text 模式直接粘贴正文"
-_HINT_MEDIA = "音视频下载与转写（ASR）在 M14 提供；本段请手动提供文本后用 text 模式接入"
+_HINT_MEDIA = "音视频下载与转写请直接把链接作为 url 投喂（M14 媒体流水线）"
 _HINT_BINARY = "仅支持 HTML 网页正文抽取；PDF/二进制文件请先转成文本再用 text 模式接入"
+# 媒体链路降级提示（与 media.HINT_MANUAL_FEED 同口径）
+_HINT_MANUAL_FEED = (
+    "可改用 POST /ingest 的 text 模式粘贴转录文本，"
+    "或把音视频文件放进 .sandbox/ingest/inbox/ 后用 media_file 投喂"
+)
 
 REFINE_SYSTEM_PROMPT = """你是 MemLayers 内容摄入的提炼助手。阅读用户给的素材，只输出一个 JSON 对象（不要输出解释或代码块以外文字）：
 {
@@ -77,6 +86,15 @@ class IngestError(Exception):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+
+
+class MediaRedirect(Exception):
+    """网页抓取时发现响应是音视频流：交给 M14 媒体流水线（不读正文、不报错）。"""
+
+    def __init__(self, url: str, content_type: str = ""):
+        super().__init__(url)
+        self.url = url
+        self.content_type = content_type
 
 
 def now_iso() -> str:
@@ -125,7 +143,7 @@ def load_task(task_id: str) -> dict:
 
 
 def list_tasks(status: str | None = None) -> list[dict]:
-    """列出任务（按创建时间倒序）；status 过滤 pending/approved/discarded。"""
+    """列出任务（按创建时间倒序）；status 过滤 pending/approved/discarded/failed。"""
     directory = ingest_dir()
     if not directory.is_dir():
         return []
@@ -152,6 +170,8 @@ def task_summary(task: dict) -> dict:
     pre = task.get("precheck") or {}
     src = task.get("source") or {}
     approval = task.get("approval") or {}
+    error = task.get("error") or {}
+    asr = ((task.get("media") or {}).get("asr") or {})
     return {
         "id": task.get("id"),
         "status": task.get("status"),
@@ -166,6 +186,12 @@ def task_summary(task: dict) -> dict:
         "similar_count": len(pre.get("similar") or []),
         "conflict_count": len(pre.get("conflicts") or []),
         "written_path": approval.get("written_path"),
+        "error_stage": error.get("stage"),
+        "error_code": error.get("code"),
+        "media_duration_s": asr.get("audio_duration_s"),
+        "asr_model": asr.get("model"),
+        "segment_count": asr.get("segment_count"),
+        "duration_ms": task.get("duration_ms"),
     }
 
 
@@ -401,6 +427,9 @@ def fetch_url(url: str, *, timeout: float | None = None, opener=None) -> dict:
                     f"降级建议：{_HINT_TEXT_ONLY}",
                     400,
                 )
+            if ctype.startswith(("audio/", "video/")):
+                # 响应本身是音视频流：不读正文，交给 M14 媒体流水线
+                raise MediaRedirect(final_url or url, ctype)
             raw = resp.read(MAX_FETCH_BYTES + 1)
     except IngestError:
         raise
@@ -416,10 +445,6 @@ def fetch_url(url: str, *, timeout: float | None = None, opener=None) -> dict:
     if len(raw) > MAX_FETCH_BYTES:
         raise IngestError(
             f"抓取失败：网页超过 {MAX_FETCH_BYTES} 字节上限。降级建议：{_HINT_TEXT_ONLY}", 400
-        )
-    if ctype.startswith(("audio/", "video/")):
-        raise IngestError(
-            f"抓取失败：不支持的内容类型「{ctype}」（音视频）。降级建议：{_HINT_MEDIA}", 400
         )
     if (
         ctype.startswith("image/")
@@ -476,8 +501,14 @@ def _first_paragraph(text: str, limit: int = 300) -> str:
 
 
 def _source_line(source: dict) -> str:
-    if (source or {}).get("type") == "url":
-        return f"来源：{(source or {}).get('final_url') or (source or {}).get('url')}"
+    src = source or {}
+    if src.get("type") == "url":
+        return f"来源：{src.get('final_url') or src.get('url')}"
+    if src.get("type") == "media":
+        if src.get("url"):
+            return f"来源：{src.get('url')}"
+        name = src.get("media_file") or "本地媒体文件"
+        return f"来源：本地媒体文件（{name}）转录"
     return "来源：用户提供的文本"
 
 
@@ -508,8 +539,13 @@ def build_refine_messages(title_hint: str | None, source: dict, material: str) -
     lines = []
     if title_hint:
         lines.append(f"【给定标题】{title_hint}")
-    if (source or {}).get("type") == "url":
-        lines.append(f"【来源链接】{(source or {}).get('url')}")
+    src = source or {}
+    if src.get("type") == "url":
+        lines.append(f"【来源链接】{src.get('url')}")
+    elif src.get("type") == "media":
+        if src.get("url"):
+            lines.append(f"【来源链接】{src.get('url')}")
+        lines.append("【素材类型】音视频自动转录文本（带语音识别误差，保留原意勿编造）")
     else:
         lines.append("【来源】用户提供的文本")
     lines.append("【素材】\n" + (material or "")[:6000])
@@ -735,52 +771,273 @@ def precheck_candidate(
     return result
 
 
-# ---------- 建任务：校验输入 → 抓取/取文本 → 提炼 → 预检 → 存 pending ----------
+# ---------- 建任务：校验输入 → 抓取/下载/转录 → 提炼 → 预检 → 存 pending（媒体失败落 failed） ----------
+
+
+def _media_mod():
+    """延迟导入媒体模块（media 依赖本模块的错误类型，避免循环导入）。"""
+    from . import media
+
+    return media
+
+
+def inbox_dir() -> Path:
+    """本地媒体投喂 inbox：media_file 只接受 inbox 内的纯文件名。"""
+    raw = os.environ.get("MEMLAYERS_INGEST_INBOX", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return ingest_dir() / "inbox"
+
+
+def resolve_media_file(name: str) -> Path:
+    """校验 media_file：纯文件名、音视频后缀、必须在 inbox 目录内（防路径穿越）。"""
+    media_mod = _media_mod()
+    raw = (name or "").strip()
+    if not raw or raw in (".", "..") or any(ch in raw for ch in ("/", "\\", ":", "\x00")):
+        raise IngestError(
+            f"media_file 只接受文件名（不含路径），请把文件放在 .sandbox/ingest/inbox/ 下。"
+            f"降级建议：{_HINT_MANUAL_FEED}",
+            400,
+        )
+    suffix = Path(raw).suffix.lower()
+    if suffix not in media_mod.MEDIA_EXTENSIONS:
+        raise IngestError(
+            f"media_file 不是支持的音视频后缀（{suffix or '无后缀'}）。降级建议：{_HINT_MANUAL_FEED}",
+            400,
+        )
+    root = inbox_dir().resolve()
+    target = (root / raw).resolve()
+    if target.parent != root:
+        raise IngestError(
+            f"media_file 越出 inbox 目录。降级建议：{_HINT_MANUAL_FEED}",
+            400,
+        )
+    if not target.is_file():
+        raise IngestError(
+            f"media_file 不存在：{raw}（请先把文件放进 .sandbox/ingest/inbox/）。"
+            f"降级建议：{_HINT_MANUAL_FEED}",
+            400,
+        )
+    return target
+
+
+def _timed_stage(name: str, status: str, started: float | None, detail: str | None = None) -> dict:
+    duration_ms = None
+    if started is not None:
+        duration_ms = int(round((time.monotonic() - started) * 1000))
+    return {"name": name, "status": status, "duration_ms": duration_ms, "detail": detail}
+
+
+def _failed_media_task(
+    *,
+    task_id: str,
+    created_at: str,
+    title_norm: str,
+    media_url: str | None,
+    source_file: Path | None,
+    stages: list[dict],
+    error: dict,
+    total_started: float,
+) -> dict:
+    """媒体链路失败的留档任务：status=failed，可查错误阶段/错误码/降级提示/已耗阶段。"""
+    task = {
+        "id": task_id,
+        "status": "failed",
+        "execution": "sync",
+        "created_at": created_at,
+        "updated_at": now_iso(),
+        "title": title_norm or None,
+        "source": {
+            "type": "media",
+            "url": media_url,
+            "media_file": Path(source_file).name if source_file else None,
+        },
+        "input": {
+            "title": title_norm or None,
+            "source_chars": 0,
+            "source_excerpt": "",
+        },
+        "media": None,
+        "stages": stages,
+        "error": error,
+        "draft": None,
+        "precheck": None,
+        "approval": None,
+        "discard": None,
+        "duration_ms": int(round((time.monotonic() - total_started) * 1000)),
+    }
+    save_task(task)
+    return task
+
+
+def _as_input_str(value) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 def create_ingest(
     *,
     text: str | None = None,
     url: str | None = None,
+    media_file: str | None = None,
     title: str | None = None,
     vault: Path | None = None,
     llm_config=None,
     llm_caller=None,
     embedder=None,
     today: date | None = None,
+    downloader=None,
+    audio_extractor=None,
+    transcriber=None,
+    asr_params: dict | None = None,
 ) -> dict:
-    """建摄入任务（同步完成抓取/提炼/预检），状态 pending，不落盘记忆库。"""
-    text_val = (text or "").strip() if isinstance(text, str) or text is None else str(text).strip()
-    url_val = (url or "").strip() if isinstance(url, str) or url is None else str(url).strip()
-    if text_val and url_val:
-        raise IngestError("url 与 text 只能提供一个（二选一）", 400)
-    if not text_val and not url_val:
-        raise IngestError("url 与 text 至少提供一个", 400)
+    """建摄入任务（同步完成抓取/下载/转录/提炼/预检），状态 pending，不落盘记忆库。
+
+    media 链路（url 命中音视频站点/后缀、网页响应为音视频流、或 media_file）失败时，
+    先落一条 status=failed 的任务（带 error.stage/code/message/hint 与已执行阶段耗时）
+    再抛 MediaError（异常对象带 .task 供 API 回传 task_id），不静默丢弃。
+    """
+    text_val = _as_input_str(text)
+    url_val = _as_input_str(url)
+    file_val = _as_input_str(media_file)
+    provided = sum(1 for v in (text_val, url_val, file_val) if v)
+    if provided > 1:
+        raise IngestError("url、text、media_file 只能提供一个（二选一）", 400)
+    if provided == 0:
+        raise IngestError("url、text、media_file 至少提供一个", 400)
 
     title_norm = _norm_title(title)
-    if url_val:
-        page = fetch_url(url_val)
-        material = page["text"]
-        source = {
-            "type": "url",
-            "url": url_val,
-            "final_url": page["final_url"],
-            "content_type": page["content_type"],
-            "page_title": page["title"] or None,
-            "truncated": page["truncated"],
-        }
-        fallback_title = page["title"] or None
-        raw_chars = len(material)
+    task_id = new_task_id()
+    created_at = now_iso()
+    total_started = time.monotonic()
+    stages: list[dict] = []
+    media_info: dict | None = None
+    media_url: str | None = None
+    source_file: Path | None = None
+    material = ""
+    source: dict = {}
+    fallback_title: str | None = None
+    raw_chars = 0
+
+    if file_val:
+        source_file = resolve_media_file(file_val)
+    elif url_val:
+        media_mod = _media_mod()
+        if media_mod.is_media_url(url_val):
+            media_url = url_val
+        else:
+            started = time.monotonic()
+            try:
+                page = fetch_url(url_val)
+            except MediaRedirect as exc:
+                # 响应是音视频流：不读正文，转媒体流水线
+                media_url = exc.url
+                stages.append(
+                    _timed_stage("fetch", "media_detected", started, exc.content_type or None)
+                )
+            else:
+                stages.append(
+                    _timed_stage(
+                        "fetch", "done", started, f"{page['content_type']}，{len(page['text'])} 字"
+                    )
+                )
+                material = page["text"]
+                source = {
+                    "type": "url",
+                    "url": url_val,
+                    "final_url": page["final_url"],
+                    "content_type": page["content_type"],
+                    "page_title": page["title"] or None,
+                    "truncated": page["truncated"],
+                }
+                fallback_title = page["title"] or None
+                raw_chars = len(material)
     else:
-        raw_chars = len(text_val)
         material = text_val[:MAX_SOURCE_CHARS]
+        raw_chars = len(text_val)
         source = {
             "type": "text",
             "url": None,
             "truncated": raw_chars > MAX_SOURCE_CHARS,
         }
-        fallback_title = None
 
+    if media_url or source_file is not None:
+        media_mod = _media_mod()
+        try:
+            media_result = media_mod.run_media_pipeline(
+                task_id=task_id,
+                ingest_root=ingest_dir(),
+                url=media_url,
+                source_file=source_file,
+                downloader=downloader,
+                audio_extractor=audio_extractor,
+                transcriber=transcriber,
+                asr_params=asr_params,
+            )
+        except media_mod.MediaError as exc:
+            stages = stages + list(getattr(exc, "stages", []) or [])
+            if "download" not in {s.get("name") for s in stages} and media_url:
+                stages.insert(0, _timed_stage("download", "failed", None, exc.message))
+            failed = _failed_media_task(
+                task_id=task_id,
+                created_at=created_at,
+                title_norm=title_norm,
+                media_url=media_url,
+                source_file=source_file,
+                stages=stages,
+                error={
+                    "stage": exc.stage,
+                    "code": exc.code,
+                    "message": exc.message,
+                    "hint": exc.hint,
+                },
+                total_started=total_started,
+            )
+            exc.task = failed
+            raise
+        stages = stages + media_result["stages"]
+        media_info = media_result["media"]
+        material = media_result["material"]
+        dl = media_info.get("download") or {}
+        asr = media_info.get("asr") or {}
+        if not material.strip():
+            err = media_mod.MediaError(
+                "语音转写失败：未识别到任何语音文本（静音或无人声）",
+                stage="transcribe",
+                code="empty_transcript",
+            )
+            stages.append(_timed_stage("transcribe", "failed", None, err.message))
+            failed = _failed_media_task(
+                task_id=task_id,
+                created_at=created_at,
+                title_norm=title_norm,
+                media_url=media_url,
+                source_file=source_file,
+                stages=stages,
+                error={
+                    "stage": err.stage,
+                    "code": err.code,
+                    "message": err.message,
+                    "hint": err.hint,
+                },
+                total_started=total_started,
+            )
+            err.task = failed
+            raise err
+        source = {
+            "type": "media",
+            "url": media_url,
+            "media_file": Path(source_file).name if source_file else None,
+            "media_title": dl.get("title") or None,
+            "duration_s": dl.get("duration_s") or asr.get("audio_duration_s"),
+            "asr_model": asr.get("model"),
+            "truncated": bool(asr.get("text_truncated")),
+        }
+        fallback_title = dl.get("title") or (Path(source_file).stem if source_file else None)
+        raw_chars = asr.get("chars") or len(material)
+
+    started = time.monotonic()
     draft = refine_candidate(
         material,
         source=source,
@@ -789,16 +1046,19 @@ def create_ingest(
         llm_config=llm_config,
         llm_caller=llm_caller,
     )
+    stages.append(_timed_stage("refine", "done", started, f"mode={draft['mode']}"))
 
     vault_dir = vault if vault is not None else ensure_sandbox()
+    started = time.monotonic()
     precheck = precheck_candidate(draft, vault_dir, embedder=embedder, today=today)
+    stages.append(_timed_stage("precheck", "done", started, precheck.get("note")))
 
     now = now_iso()
     task = {
-        "id": new_task_id(),
+        "id": task_id,
         "status": "pending",
-        "execution": "sync",  # 预留 async：任务模型字段先落，后续异步执行不改协议
-        "created_at": now,
+        "execution": "sync",  # 同步长耗时如实标注；未来 async 不改协议
+        "created_at": created_at,
         "updated_at": now,
         "title": draft["title"],
         "source": source,
@@ -807,6 +1067,10 @@ def create_ingest(
             "source_chars": raw_chars,
             "source_excerpt": material[:2000],
         },
+        "media": media_info,
+        "stages": stages,
+        "error": None,
+        "duration_ms": int(round((time.monotonic() - total_started) * 1000)),
         "draft": draft,
         "precheck": precheck,
         "approval": None,

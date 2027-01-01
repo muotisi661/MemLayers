@@ -696,10 +696,16 @@ def post_ask(req: AskRequest) -> dict:
 
 
 class IngestRequest(BaseModel):
-    """POST /ingest 请求体：url 与 text 二选一，title 可选。"""
+    """POST /ingest 请求体：url / text / media_file 三选一，title 可选。"""
 
-    url: str | None = Field(default=None, description="网页链接（http/https），与 text 二选一")
-    text: str | None = Field(default=None, description="直接投喂的文本，与 url 二选一")
+    url: str | None = Field(
+        default=None, description="网页或音视频链接（http/https），与 text/media_file 三选一"
+    )
+    text: str | None = Field(default=None, description="直接投喂的文本，与 url/media_file 三选一")
+    media_file: str | None = Field(
+        default=None,
+        description="本地音视频文件名（放在 .sandbox/ingest/inbox/ 下，不含路径），跳过下载直接转写",
+    )
     title: str | None = Field(default=None, description="可选标题，覆盖提炼出的标题")
 
 
@@ -721,27 +727,48 @@ def _ingest_save_or_http(task: dict) -> dict:
 
 @app.post("/ingest")
 def post_ingest(req: IngestRequest) -> dict:
-    """建摄入任务：同步完成 抓取/提炼/预检，状态 pending，默认不落盘记忆库。
+    """建摄入任务：同步完成 抓取/下载/转录/提炼/预检，状态 pending，默认不落盘记忆库。
 
     url 抓取失败返回明确错误与降级提示（类型/网络/过大/无正文，不静默）；
+    音视频 url（或 media_file）走 yt-dlp 下载 → ffmpeg 抽音频 → 本地 faster-whisper 转录，
+    失败时任务保留 status=failed 可查，响应 detail 带 task_id/stage/code/hint（不静默丢弃）；
     提炼 LLM 走 MEMLAYERS_LLM_*，未配置或失败降级摘录式（mode=extractive）。
     """
     vault = get_vault_dir()
     try:
         return ingest.create_ingest(
-            text=req.text, url=req.url, title=req.title, vault=vault
+            text=req.text,
+            url=req.url,
+            media_file=req.media_file,
+            title=req.title,
+            vault=vault,
         )
     except ingest.IngestError as exc:
+        failed = getattr(exc, "task", None)
+        if failed:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={
+                    "message": exc.message,
+                    "task_id": failed.get("id"),
+                    "status": failed.get("status"),
+                    "stage": getattr(exc, "stage", None),
+                    "code": getattr(exc, "code", None),
+                    "hint": getattr(exc, "hint", None),
+                    "stages": failed.get("stages"),
+                    "error": failed.get("error"),
+                },
+            ) from exc
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @app.get("/ingest")
 def get_ingest_list(
-    status: Literal["pending", "approved", "discarded"] | None = Query(
-        default=None, description="按状态筛选：pending/approved/discarded，省略返回全部"
+    status: Literal["pending", "approved", "discarded", "failed"] | None = Query(
+        default=None, description="按状态筛选：pending/approved/discarded/failed，省略返回全部"
     ),
 ) -> dict:
-    """待审列表：返回任务摘要（含模式、相似/冲突计数），按创建时间倒序。"""
+    """待审/失败列表：返回任务摘要（含模式、相似/冲突计数、媒体耗时与错误阶段），按创建时间倒序。"""
     tasks = ingest.list_tasks(status=status)
     return {
         "status": status,
