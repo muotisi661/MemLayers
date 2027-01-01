@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -331,11 +333,50 @@ def build_plan(vault: Path, ids: list[str] | None = None) -> DreamPlan:
     return plan
 
 
+def plan_fingerprint(plan: DreamPlan) -> str:
+    """预览方案指纹（M12）：apply 前重检用，状态与预览不一致即拒绝应用。
+
+    覆盖冲突对、每条改写方案（原句/新句/端口/行号/verified）以及受影响文件的
+    改写前后全文哈希：冲突消失、新增、或目标文件内容在预览后被改动都会变。
+    不含 warnings 与展示用 diff（均由上述内容确定性派生）。
+    """
+    payload = {
+        "mode": plan.mode,
+        "conflicts": plan.conflicts,
+        "rewrites": [
+            {
+                "target_id": r.target_id,
+                "source_id": r.source_id,
+                "kind": r.kind,
+                "old_value": r.old_value,
+                "new_value": r.new_value,
+                "line": r.line_no,
+                "old_sentence": r.old_sentence,
+                "new_sentence": r.new_sentence,
+                "verified_before": r.verified_before,
+                "verified_after": r.verified_after,
+            }
+            for r in plan.rewrites
+        ],
+        "files": [
+            {
+                "path": f.path,
+                "before_sha256": hashlib.sha256(f.before_text.encode("utf-8")).hexdigest(),
+                "after_sha256": hashlib.sha256(f.after_text.encode("utf-8")).hexdigest(),
+            }
+            for f in plan.files
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def plan_to_dict(plan: DreamPlan) -> dict:
-    """预览接口返回的 JSON 结构（不落盘）。"""
+    """预览接口返回的 JSON 结构（不落盘）；fingerprint 供 apply 前冲突重检。"""
     return {
         "conflict": bool(plan.rewrites),
         "mode": plan.mode,
+        "fingerprint": plan_fingerprint(plan),
         "conflicts": plan.conflicts,
         "rewrites": [
             {

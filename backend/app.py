@@ -35,6 +35,7 @@ from .parser import Layer, MemoryEntry, parse_vault
 from .rules import KERNEL_PATH, Decision, classify
 from .sandbox import SandboxError, ensure_sandbox, reset_sandbox, source_dir
 from .search import search_index
+from .write_lock import write_lock
 
 # L0 子项字符硬上限，与 vendor/amk.py 的 DEFAULT_LIMIT、DEFAULT_USER_LIMIT 口径一致
 L0_KERNEL_LIMIT = 2200  # kernel/KERNEL.md
@@ -418,53 +419,80 @@ class FeedRequest(BaseModel):
     apply: bool = Field(default=False, description="为真时才写入沙盒；默认只判定不落盘")
 
 
+def run_feed(content: str, title: str | None = None, apply: bool = False) -> dict:
+    """投喂核心（REST POST /feed 与 MCP feed_memory 共用）：判定 + 可选写沙盒。
+
+    判定：规则引擎顺序命中即停，返回层级 + 理由 + 目标路径。
+    写入：apply=true 才写沙盒副本（源 vault 只读）；L0 满只给挤掉建议、不自动挤也不写。
+    并发：整段持全局写锁（write_lock），与 dream apply 共用同一把锁，避免并发改写交错。
+    """
+    if not isinstance(content, str):
+        raise ValueError("content 必须是字符串")
+    with write_lock():
+        decision = classify(content, title=title)
+        sandbox = get_vault_dir()
+        result = {
+            "layer": decision.layer,
+            "kind": decision.kind,
+            "rule": decision.rule,
+            "reason": decision.reason,
+            "volatility": decision.volatility,
+            "shelf_life_days": decision.shelf_life_days,
+            "target_path": decision.target_path,
+            "tags": decision.tags,
+            "warnings": list(decision.warnings),
+            "apply_requested": apply,
+            "applied": False,
+            "written_path": None,
+            "l0": None,
+        }
+        blocked = False
+        if decision.layer == "L0":
+            info = _l0_capacity(sandbox, content)
+            result["l0"] = info
+            if info["full"]:
+                blocked = True
+                sug = (info.get("eviction") or {}).get("suggested")
+                sug_desc = f"{sug['id']}（{sug['chars']} 字符）" if sug else "无候选"
+                result["reason"] += (
+                    f" L0 已满（{info['chars_after']}/{info['limit']}），建议挤掉 {sug_desc}；"
+                    "不自动挤，需人工确认。"
+                )
+                if apply:
+                    result["warnings"].append("L0 已满，未写入；请确认挤掉建议后再操作")
+
+        if apply and not blocked:
+            today = date.today()
+            if decision.layer == "L0":
+                result["written_path"] = _append_l0(sandbox, content, today)
+            else:
+                result["written_path"] = _write_new_entry(sandbox, decision, content, title)
+            result["applied"] = True
+
+        return result
+
+
 @app.post("/feed")
 def post_feed(req: FeedRequest) -> dict:
     """投喂判定：规则引擎顺序命中即停，返回层级 + 理由 + 目标路径；apply=true 才写沙盒。"""
-    decision = classify(req.content, title=req.title)
-    sandbox = get_vault_dir()
-    result = {
-        "layer": decision.layer,
-        "kind": decision.kind,
-        "rule": decision.rule,
-        "reason": decision.reason,
-        "volatility": decision.volatility,
-        "shelf_life_days": decision.shelf_life_days,
-        "target_path": decision.target_path,
-        "tags": decision.tags,
-        "warnings": list(decision.warnings),
-        "apply_requested": req.apply,
-        "applied": False,
-        "written_path": None,
-        "l0": None,
-    }
-    blocked = False
-    if decision.layer == "L0":
-        info = _l0_capacity(sandbox, req.content)
-        result["l0"] = info
-        if info["full"]:
-            blocked = True
-            sug = (info.get("eviction") or {}).get("suggested")
-            sug_desc = f"{sug['id']}（{sug['chars']} 字符）" if sug else "无候选"
-            result["reason"] += (
-                f" L0 已满（{info['chars_after']}/{info['limit']}），建议挤掉 {sug_desc}；"
-                "不自动挤，需人工确认。"
-            )
-            if req.apply:
-                result["warnings"].append("L0 已满，未写入；请确认挤掉建议后再操作")
-
-    if req.apply and not blocked:
-        today = date.today()
-        if decision.layer == "L0":
-            result["written_path"] = _append_l0(sandbox, req.content, today)
-        else:
-            result["written_path"] = _write_new_entry(sandbox, decision, req.content, req.title)
-        result["applied"] = True
-
-    return result
+    return run_feed(req.content, title=req.title, apply=req.apply)
 
 
 # ---------- 段4：dream 归并（预览不落盘；应用只写沙盒） ----------
+
+
+def validate_dream_ids(ids: list[str] | None) -> list[str] | None:
+    """校验并清理 /dream/* 的两条冲突条目 id（REST 与 MCP 共用同一口径）。"""
+    if ids is None:
+        return None
+    if len(ids) != 2:
+        raise ValueError("ids 必须正好两条（冲突的两个条目 id）")
+    cleaned = [s.strip() for s in ids]
+    if not all(cleaned):
+        raise ValueError("ids 不能包含空字符串")
+    if cleaned[0] == cleaned[1]:
+        raise ValueError("ids 不能是同一个条目")
+    return cleaned
 
 
 class DreamRequest(BaseModel):
@@ -474,74 +502,104 @@ class DreamRequest(BaseModel):
         default=None,
         description="两条冲突条目 id（相对 vault，按旧→新或任意顺序；verified 较新者为准）；省略自动检测",
     )
+    expected: str | None = Field(
+        default=None,
+        description="预览返回的 fingerprint；提供时 apply 前重新检测冲突，状态已变（冲突消失/新增/文件被改）返回 409",
+    )
 
     @field_validator("ids")
     @classmethod
     def _check_ids(cls, v: list[str] | None) -> list[str] | None:
-        if v is None:
-            return v
-        if len(v) != 2:
-            raise ValueError("ids 必须正好两条（冲突的两个条目 id）")
-        cleaned = [s.strip() for s in v]
-        if not all(cleaned):
-            raise ValueError("ids 不能包含空字符串")
-        if cleaned[0] == cleaned[1]:
-            raise ValueError("ids 不能是同一个条目")
-        return cleaned
+        return validate_dream_ids(v)
 
 
 def _plan_or_404(ids: list[str] | None):
-    """读沙盒生成归并方案；显式 id 不存在返回 404。"""
+    """读沙盒生成归并方案；id 数量/格式错抛 ValueError，显式 id 不存在返回 404。"""
+    cleaned = validate_dream_ids(ids)
     sandbox = get_vault_dir()
     try:
-        return sandbox, build_plan(sandbox, ids=ids)
+        return sandbox, build_plan(sandbox, ids=cleaned)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"记忆不存在：{exc.args[0]}") from exc
 
 
+def run_dream_preview(ids: list[str] | None = None) -> dict:
+    """归并预览核心（REST /dream/preview 与 MCP dream_preview 共用）：只读不落盘。"""
+    with write_lock():
+        _, plan = _plan_or_404(ids)
+        return plan_to_dict(plan)
+
+
+def _stale_preview_detail(plan) -> str:
+    """apply 前重检失败时的明确错误：说明当前冲突状态，要求重新预览。"""
+    if plan.rewrites:
+        pairs = "；".join(
+            f"{r.target_id} 与 {r.source_id}（{r.old_value} → {r.new_value}）" for r in plan.rewrites
+        )
+        state = f"当前待归并冲突 {len(plan.rewrites)} 条：{pairs}"
+    else:
+        state = "当前无待归并冲突（预览时的冲突已消失或已被处理）"
+    return (
+        f"预览后状态已变更，拒绝 apply（未改写任何文件）：{state}。"
+        "请重新调用 POST /dream/preview 获取最新方案与 fingerprint 后再应用。"
+    )
+
+
 @app.post("/dream/preview")
 def post_dream_preview(req: DreamRequest | None = None) -> dict:
-    """归并预览：返回改写 diff（旧句→新句）与受影响文件，不落盘。"""
+    """归并预览：返回改写 diff（旧句→新句）、受影响文件与 fingerprint，不落盘。"""
     ids = req.ids if req else None
-    _, plan = _plan_or_404(ids)
-    return plan_to_dict(plan)
+    return run_dream_preview(ids)
+
+
+def run_dream_apply(ids: list[str] | None = None, expected: str | None = None) -> dict:
+    """应用归并核心：在全局写锁内先重跑冲突检测；expected 指纹不一致则 409 拒绝。
+
+    expected 为 None 时按当前最新方案应用（兼容旧调用）；提供时必须是最近一次
+    预览返回的 fingerprint，冲突消失/新增/目标文件被改都会导致不一致而拒绝改写。
+    """
+    with write_lock():
+        sandbox, plan = _plan_or_404(ids)
+        preview = plan_to_dict(plan)
+        if expected is not None and expected.strip() != preview["fingerprint"]:
+            raise HTTPException(status_code=409, detail=_stale_preview_detail(plan))
+        changed_files = []
+        for f in plan.files:
+            target = _rel_target(sandbox, f.path)
+            # 保留原文件行尾（CRLF/LF），不经过通用换行转换
+            with target.open("w", encoding="utf-8", newline="") as fh:
+                fh.write(f.after_text)
+            changed_files.append(
+                {
+                    "path": f.path,
+                    "old_sentence": f.old_sentence,
+                    "new_sentence": f.new_sentence,
+                    "after_snippet": snippet_after(f),
+                    "diff": f.diff,
+                }
+            )
+        preview["applied"] = bool(changed_files)
+        preview["changed_files"] = changed_files
+        preview["receipt"] = {
+            "changed_count": len(changed_files),
+            "changed_paths": [c["path"] for c in changed_files],
+            "sandbox": sandbox.name,
+            "restore": "POST /sandbox/reset",
+        }
+        preview["message"] = (
+            f"已改写 {len(changed_files)} 个文件（沙盒副本），POST /sandbox/reset 可恢复"
+            if changed_files
+            else "未发现可应用的冲突改写"
+        )
+        return preview
 
 
 @app.post("/dream/apply")
 def post_dream_apply(req: DreamRequest | None = None) -> dict:
     """应用归并到沙盒副本：改写原句 + 更新 verified，返回回执（改了哪些文件、改后片段）。"""
     ids = req.ids if req else None
-    sandbox, plan = _plan_or_404(ids)
-    changed_files = []
-    for f in plan.files:
-        target = _rel_target(sandbox, f.path)
-        # 保留原文件行尾（CRLF/LF），不经过通用换行转换
-        with target.open("w", encoding="utf-8", newline="") as fh:
-            fh.write(f.after_text)
-        changed_files.append(
-            {
-                "path": f.path,
-                "old_sentence": f.old_sentence,
-                "new_sentence": f.new_sentence,
-                "after_snippet": snippet_after(f),
-                "diff": f.diff,
-            }
-        )
-    preview = plan_to_dict(plan)
-    preview["applied"] = bool(changed_files)
-    preview["changed_files"] = changed_files
-    preview["receipt"] = {
-        "changed_count": len(changed_files),
-        "changed_paths": [c["path"] for c in changed_files],
-        "sandbox": sandbox.name,
-        "restore": "POST /sandbox/reset",
-    }
-    preview["message"] = (
-        f"已改写 {len(changed_files)} 个文件（沙盒副本），POST /sandbox/reset 可恢复"
-        if changed_files
-        else "未发现可应用的冲突改写"
-    )
-    return preview
+    expected = req.expected if req else None
+    return run_dream_apply(ids, expected=expected)
 
 
 @app.post("/index/rebuild")

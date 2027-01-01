@@ -2,6 +2,18 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — M12 写工具段1（并发锁 + apply 前重检 + MCP 写工具默认关）
+
+为 MCP 开放写工具扫清前置：写开关默认关闭、写路径共用一把进程内锁、dream apply 前重检，并先上两件低风险工具（`dream_apply` 下一段）。
+
+### 新增
+
+- **写工具开关（默认关）**：`backend/mcp_server.py` 只在 `MEMLAYERS_MCP_WRITE=1` 时注册写工具（未设/`0`/`true` 等一律只读五件）；`create_server(write=?)` 工厂按开关构建，stdio 子进程同样读取该环境变量。README 新增「写工具（默认关闭）」一节，写明写入范围、判定口径与风险边界。
+- **写工具两件**：`feed_memory(text, title=None, apply=True)` 薄封装 `app.run_feed`（与 `POST /feed` 逐字段一致，只写沙盒副本，`apply=false` 只判定，L0 满只给挤掉建议不写）；`dream_preview(ids=None)` 只读预览不改库，返回 `fingerprint`。本段不暴露 `dream_apply`。
+- **共享写锁**（`backend/write_lock.py`）：`WRITE_LOCK = threading.RLock()` + `write_lock()`，REST `/feed` 写、`/dream/apply`、`/dream/preview` 与 MCP `feed_memory` / `dream_preview` 共用同一把，`backend/app.py` 抽出 `run_feed` / `run_dream_preview` / `run_dream_apply` 供 REST 与 MCP 复用。
+- **apply 前冲突重检**：`POST /dream/preview` 返回 `fingerprint`（覆盖冲突对、改写方案与受影响文件全文哈希）；`POST /dream/apply` 接受可选 `expected`，在写锁内重跑冲突检测后比对，预览后状态已变（冲突消失/新增/目标文件被改）返回 `409` 并说明当前冲突状态、不改写任何文件；省略 `expected` 按当前最新方案应用（兼容旧调用）。
+- **测试**：新增 `tests/test_m12_write.py`（20 例）：开关两种状态（含真实 stdio 子进程）、`feed_memory` 判定与 REST 一致性及 L0 追加、`dream_preview` 只读与指纹、`WRITE_LOCK` 互斥阻塞、重检 409 拒绝（冲突消失/新增）与命中应用；全量 **200** 个 pytest 用例通过，ruff 无告警。
+
 ## v0.3.0 — 只读 MCP server（stdio，2027-01-01）
 
 把前两期的检索、问答、四层概览、条目详情与保鲜报告包成一个只读 MCP server，走 stdio 挂进 Claude Code、Cursor 等 MCP 客户端，让外部 agent 直接查这座分层记忆库；语义（冲突以 `preferred` 为准、`low_confidence` 明确说不知道、`stale` 标注可能过期）原样穿透，不二次加工。

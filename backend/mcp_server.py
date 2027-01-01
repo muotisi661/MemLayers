@@ -1,20 +1,26 @@
-"""M10 段1：MemLayers 只读 MCP server（stdio）。
+"""M10/M12：MemLayers MCP server（stdio）。
 
-五个只读工具薄封装现有后端（不复制逻辑）：
+只读五件（始终注册，薄封装现有后端，不复制逻辑）：
 - search_memories：复用 app.run_search（与 REST /search 同字段）
 - ask_memory：复用 app.run_ask（与 REST /ask 同字段）
 - list_layers：复用 app.get_layers（与 REST /layers 同字段）
 - get_memory：复用 app.get_memory（与 REST /memories/{id} 同字段）
 - freshness_report：复用 app.get_freshness（与 REST /freshness 同字段）
 
+写工具（M12，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1 时注册）：
+- feed_memory：复用 app.run_feed（与 REST POST /feed 同判定、同沙盒口径，走同一把写锁）
+- dream_preview：复用 app.run_dream_preview（只读预览，不落盘）
+本段不暴露 dream_apply（下一段）。
+
 配置沿用现有环境变量（MEMLAYERS_VAULT / MEMLAYERS_SANDBOX_DIR /
 MEMLAYERS_INDEX_PATH / MEMLAYERS_LLM_*），不新增配置文件；默认 sample-vault。
 stdio 红线：stdout 只走协议，日志全部 stderr，无启动横幅、无 print。
-启动：python -m backend.mcp_server
+启动：python -m backend.mcp_server（写工具：MEMLAYERS_MCP_WRITE=1 python -m backend.mcp_server）
 """
 
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from fastapi import HTTPException
@@ -23,93 +29,151 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
 from . import app as api
-from .app import run_ask, run_search
+from .app import run_ask, run_dream_preview, run_feed, run_search
 
 VERSION = __version__
+WRITE_ENV = "MEMLAYERS_MCP_WRITE"
 
-server = MCPServer(
-    name="memlayers",
-    version=VERSION,
-    instructions=(
-        "MemLayers 分层记忆治理的只读接口。检索/问答结果中的 freshness、冲突标注、"
-        "preferred 与 low_confidence 语义原样透传：检测到冲突时以 preferred 条目为准；"
-        "low_confidence 为真表示库内无足够依据，必须明确回答不知道，不得编造。"
-        "检索与问答需要索引已存在，否则返回索引未建立的错误提示。"
-    ),
-    log_level="WARNING",
+_READ_INSTRUCTIONS = (
+    "MemLayers 分层记忆治理接口。检索/问答结果中的 freshness、冲突标注、"
+    "preferred 与 low_confidence 语义原样透传：检测到冲突时以 preferred 条目为准；"
+    "low_confidence 为真表示库内无足够依据，必须明确回答不知道，不得编造。"
+    "检索与问答需要索引已存在，否则返回索引未建立的错误提示。"
+)
+
+_WRITE_INSTRUCTIONS = (
+    "写工具已启用（MEMLAYERS_MCP_WRITE=1）：feed_memory 写入只落沙盒副本（源 vault 只读，"
+    "POST /sandbox/reset 可恢复），判定口径与 REST POST /feed 一致；dream_preview 只读预览、"
+    "不改库；本 server 不提供 dream_apply，应用归并仍走 REST POST /dream/apply。"
 )
 
 
-@server.tool(
-    description=(
-        "混合/向量/关键词检索分层记忆库，返回 chunk 列表（路径、标题链、片段、layer、"
-        "verified、freshness、冲突标注 conflict_group/preferred/conflict_with、low_confidence）。"
-        "冲突条目以 preferred 为准；low_confidence 为真表示证据不足、不要当作确定结论。"
-        "字段与 REST /search 一致。"
+def write_enabled() -> bool:
+    """写工具开关：仅 MEMLAYERS_MCP_WRITE=1 时启用，未设或其它值一律关闭。"""
+    return os.environ.get(WRITE_ENV, "").strip() == "1"
+
+
+def create_server(write: bool | None = None) -> MCPServer:
+    """构建 MCP server；write=None 时按环境变量决定是否注册写工具。"""
+    enabled = write_enabled() if write is None else write
+    srv = MCPServer(
+        name="memlayers",
+        version=VERSION,
+        instructions=_READ_INSTRUCTIONS + (_WRITE_INSTRUCTIONS if enabled else ""),
+        log_level="WARNING",
     )
-)
-def search_memories(
-    query: str,
-    k: int = 5,
-    mode: Literal["hybrid", "vector", "keyword"] = "hybrid",
-) -> dict:
-    """检索记忆库（只读）。"""
-    try:
-        return run_search(query, k=k, mode=mode)
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
 
-
-@server.tool(
-    description=(
-        "对记忆库提问，返回带引用的回答（answer、citations、conflict、low_confidence、mode、"
-        "degraded 等，字段与 REST /ask 一致）。冲突时以 preferred 条目为准并在回答与引用中标注；"
-        "low_confidence 为真时确定性拒答并明确说不知道，不得编造或补全。"
+    @srv.tool(
+        description=(
+            "混合/向量/关键词检索分层记忆库，返回 chunk 列表（路径、标题链、片段、layer、"
+            "verified、freshness、冲突标注 conflict_group/preferred/conflict_with、low_confidence）。"
+            "冲突条目以 preferred 为准；low_confidence 为真表示证据不足、不要当作确定结论。"
+            "字段与 REST /search 一致。"
+        )
     )
-)
-def ask_memory(question: str, k: int = 5) -> dict:
-    """问答记忆库（只读）。"""
-    try:
-        return run_ask(question, k=k)
-    except ValueError as exc:
-        raise ToolError(str(exc)) from exc
+    def search_memories(
+        query: str,
+        k: int = 5,
+        mode: Literal["hybrid", "vector", "keyword"] = "hybrid",
+    ) -> dict:
+        """检索记忆库（只读）。"""
+        try:
+            return run_search(query, k=k, mode=mode)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
-
-@server.tool(
-    description=(
-        "四层记忆概览：每层条目数与字符占用；L0 拆 KERNEL.md / user.md 子项配额与占用率。"
-        "字段与 REST /layers 一致。"
+    @srv.tool(
+        description=(
+            "对记忆库提问，返回带引用的回答（answer、citations、conflict、low_confidence、mode、"
+            "degraded 等，字段与 REST /ask 一致）。冲突时以 preferred 条目为准并在回答与引用中标注；"
+            "low_confidence 为真时确定性拒答并明确说不知道，不得编造或补全。"
+        )
     )
-)
-def list_layers() -> dict:
-    """列出四层记忆概览（只读）。"""
-    return api.get_layers()
+    def ask_memory(question: str, k: int = 5) -> dict:
+        """问答记忆库（只读）。"""
+        try:
+            return run_ask(question, k=k)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
-
-@server.tool(
-    description=(
-        "按 id（相对 vault 的路径，如 memory/facts/local-model-port.md）读取单条记忆详情："
-        "id/title/tags/verified/freshness/content/path/warnings；freshness 按当前日期现算。"
-        "字段与 REST /memories/{id} 一致；不存在时报错。"
+    @srv.tool(
+        description=(
+            "四层记忆概览：每层条目数与字符占用；L0 拆 KERNEL.md / user.md 子项配额与占用率。"
+            "字段与 REST /layers 一致。"
+        )
     )
-)
-def get_memory(id: str) -> dict:
-    """读取单条记忆详情（只读）。"""
-    try:
-        return api.get_memory(id)
-    except HTTPException as exc:
-        raise ToolError(str(exc.detail)) from exc
+    def list_layers() -> dict:
+        """列出四层记忆概览（只读）。"""
+        return api.get_layers()
 
-
-@server.tool(
-    description=(
-        "时间轴保鲜报告：返回今天每条记忆的 verified/age_days/freshness 与汇总计数。"
-        "字段与 REST /freshness 一致。"
+    @srv.tool(
+        description=(
+            "按 id（相对 vault 的路径，如 memory/facts/local-model-port.md）读取单条记忆详情："
+            "id/title/tags/verified/freshness/content/path/warnings；freshness 按当前日期现算。"
+            "字段与 REST /memories/{id} 一致；不存在时报错。"
+        )
     )
-)
-def freshness_report() -> dict:
-    """生成保鲜报告（只读，按当前日期现算）。"""
-    return api.get_freshness(at=None)
+    def get_memory(id: str) -> dict:
+        """读取单条记忆详情（只读）。"""
+        try:
+            return api.get_memory(id)
+        except HTTPException as exc:
+            raise ToolError(str(exc.detail)) from exc
+
+    @srv.tool(
+        description=(
+            "时间轴保鲜报告：返回今天每条记忆的 verified/age_days/freshness 与汇总计数。"
+            "字段与 REST /freshness 一致。"
+        )
+    )
+    def freshness_report() -> dict:
+        """生成保鲜报告（只读，按当前日期现算）。"""
+        return api.get_freshness(at=None)
+
+    if enabled:
+
+        @srv.tool(
+            description=(
+                "投喂一条记忆到分层记忆库（写工具）。判定口径与 REST POST /feed 完全一致："
+                "规则引擎顺序命中即停——易腐值（端口/IP/版本/价格/日期状态）→ L1 facts；"
+                "约束/偏好祈使 → L0 候选（kernel/KERNEL.md）；流程/步骤 → L1 procedures；"
+                "长文(>800字)或链接+出处 → L2 references；其余一句话事实 → L1 facts；"
+                "判不了 → inbox。写入范围：只写沙盒副本（源 vault 只读，POST /sandbox/reset 可恢复），"
+                "apply=true（默认）才落盘，apply=false 只判定不写；L0 满时只返回挤掉建议、"
+                "不自动挤也不写入。返回字段与 REST POST /feed 一致。"
+            )
+        )
+        def feed_memory(text: str, title: str | None = None, apply: bool = True) -> dict:
+            """投喂记忆（写沙盒副本；apply=false 只判定不落盘）。"""
+            try:
+                return run_feed(text, title=title, apply=apply)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            except HTTPException as exc:
+                raise ToolError(str(exc.detail)) from exc
+
+        @srv.tool(
+            description=(
+                "dream 归并预览（只读，不落盘、不改库）：自动检测 L0/L1 同主题端口冲突"
+                "（或显式传两条 ids），返回 conflict/mode/conflicts/rewrites/affected_files/"
+                "files(diff)/warnings/fingerprint，applied 恒为 false。改写口径：以 verified "
+                "较新者为准，整行替换旧端口并去掉补丁性括号注释；fingerprint 供 REST "
+                "POST /dream/apply 的 expected 对账（状态已变会被 409 拒绝）。"
+            )
+        )
+        def dream_preview(ids: list[str] | None = None) -> dict:
+            """归并预览（只读）。ids 省略自动检测；显式传正好两条条目 id。"""
+            try:
+                return run_dream_preview(ids)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
+            except HTTPException as exc:
+                raise ToolError(str(exc.detail)) from exc
+
+    return srv
+
+
+server = create_server()
 
 
 def main() -> None:

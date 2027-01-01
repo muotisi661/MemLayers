@@ -126,8 +126,8 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 - 启动时把源 vault 复制到沙盒目录；**所有只读接口（`/layers`、`/memories`、`/memories/{id}`、`/freshness`）统一读沙盒**，写接口只写沙盒，样本源 `sample-vault/` 永不被改写。
 - `POST /sandbox/reset` 一键清空沙盒并从源重新复制，reset 后沙盒即样本原件；`GET /sandbox` 看沙盒状态。
 - `POST /feed` 投喂判定（规则引擎 v1）：返回判定层级 + 理由 + 目标路径建议；`apply=true` 才写入沙盒。规则顺序：易腐值 → 约束/偏好（L0 候选，满时只给挤掉建议不自动挤）→ 流程/步骤 → 长文/资料 → 一句话事实 → 判不了进 inbox。
-- `POST /dream/preview` 归并预览：输入两条冲突条目 id（`{"ids": ["kernel/KERNEL.md", "memory/facts/local-model-port.md"]}`），省略 `ids` 则自动检测样本库冲突对；返回旧句→新句改写 diff 与受影响文件，**不落盘**。改写口径是改写原句不留补丁（旧端口值整句更新，去掉「旧记录/待归并」类括号注释），并把目标条目的 `verified` 更新为两者较新日期。
-- `POST /dream/apply` 应用归并：把预览改写写入沙盒副本，返回回执（`changed_files`、改后片段 `after_snippet`）；`POST /sandbox/reset` 一键恢复样本原件。
+- `POST /dream/preview` 归并预览：输入两条冲突条目 id（`{"ids": ["kernel/KERNEL.md", "memory/facts/local-model-port.md"]}`），省略 `ids` 则自动检测样本库冲突对；返回旧句→新句改写 diff、受影响文件与 `fingerprint`，**不落盘**。改写口径是改写原句不留补丁（旧端口值整句更新，去掉「旧记录/待归并」类括号注释），并把目标条目的 `verified` 更新为两者较新日期。
+- `POST /dream/apply` 应用归并：把预览改写写入沙盒副本，返回回执（`changed_files`、改后片段 `after_snippet`）；`POST /sandbox/reset` 一键恢复样本原件。**apply 前冲突重检**：请求体可带 `expected`（预览返回的 `fingerprint`），apply 在写锁内重新跑冲突检测后比对指纹，预览后状态已变（冲突消失/新增、目标文件被改）返回 `409` 拒绝并说明当前冲突状态，不改写任何文件；须重新预览后再应用。省略 `expected` 时按当前最新方案应用（兼容旧调用）。
 
 ### dream 归并 curl 实测
 
@@ -226,9 +226,9 @@ python -m backend.app
 
 25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19），不在问答层范围。
 
-## MCP 接入（只读，stdio，v0.3.0 新增）
+## MCP 接入（stdio；v0.3.0 只读，写工具默认关闭）
 
-MemLayers 提供只读 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端经五件只读工具检索与问答记忆库。**不含写工具、不暴露 resources**，写入仍只走 REST 写接口。
+MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；M12 起的低风险写工具（`feed_memory` / `dream_preview`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
 
 启动命令（客户端拉起时用同一条命令，不需要先启动 HTTP 服务）：
 
@@ -253,6 +253,25 @@ python -m backend.mcp_server
 - **冲突以 `preferred` 为准**：冲突对双命中时两条都保留，`conflict_group` 标记分组、`preferred` 指向 verified 较新者，其余为被取代条目；`ask_memory` 在回答与引用中标注该关系。
 - **`low_confidence` 即拒答**：为真表示库内证据不足，`ask_memory` 确定性拒答「不知道」并附带最接近出处，**不得编造或补全**；`search_memories` 命中带 `low_confidence` 时同样只作线索、不得当作确定结论。
 - 无索引时报明确错误（不是空结果），先建索引再调 `search_memories` / `ask_memory`。
+
+### 写工具（默认关闭，`MEMLAYERS_MCP_WRITE=1` 启用，M12 新增）
+
+写工具**默认关闭**：启动子进程时环境变量 `MEMLAYERS_MCP_WRITE` 未设或不为 `1`（`0`、`true` 等都算关）时，`tools/list` 仍只有上面五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册两件写工具（共七件）：
+
+```json
+"env": { "MEMLAYERS_MCP_WRITE": "1" }
+```
+
+| 工具 | 参数 | 返回语义与口径 |
+|---|---|---|
+| `feed_memory` | `text`（str，必填）；`title`（str，可选）；`apply`（bool，默认 `true`） | 投喂一条记忆，薄封装 `run_feed`，与 `POST /feed` 逐字段一致。判定口径：规则引擎顺序命中即停（易腐值 → L1 facts；约束/偏好祈使 → L0 候选 `kernel/KERNEL.md`；流程/步骤 → L1 procedures；长文 >800 字或链接+出处 → L2 references；其余一句话事实 → L1 facts；判不了 → inbox）。**写入范围**：只写沙盒副本（源 vault 只读，`POST /sandbox/reset` 可恢复）；`apply=false` 只判定不落盘；L0 满时只返回挤掉建议、不自动挤也不写入 |
+| `dream_preview` | `ids`（list[str]，可选；省略自动检测，显式必须正好两条条目 id） | dream 归并只读预览（不落盘、不改库）：返回 `conflict`/`mode`/`conflicts`/`rewrites`/`affected_files`/`files(diff)`/`warnings`/`fingerprint`，`applied` 恒为 `false`，与 `POST /dream/preview` 一致 |
+
+风险与边界：
+
+- **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 与 `dream_apply` 工具，删改全库与归并落盘仍须人工走 REST。
+- **feed 写与 dream apply 共用一把进程内写锁**（`backend/write_lock.py` 的 `WRITE_LOCK`，`threading.RLock`），REST 与 MCP 同一把，并发写串行、不会交错改写。
+- **本段不暴露 `dream_apply`**：`dream_preview` 返回的 `fingerprint` 供 REST `POST /dream/apply` 的 `expected` 做 apply 前重检；apply 工具下一段再接。
 
 ### 真客户端验收（Antigravity，2027-01-01）
 
@@ -289,7 +308,7 @@ python -m backend.mcp_server
 "env": { "MEMLAYERS_VAULT": "<你的真实 vault 绝对路径>" }
 ```
 
-> 提醒：MCP 侧只有只读工具，但指向真实库前请确认该目录无其它写入方；用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。
+> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多两件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。写工具默认关闭，开启后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
 
 ### Cursor 配置
 
