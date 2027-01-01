@@ -108,7 +108,7 @@ def test_rule_decision_layer_and_reason_keywords(content, expected, keywords):
     # 默认只判定不落盘
     assert data["apply_requested"] is False
     assert data["applied"] is False and data["written_path"] is None
-    assert client.get("/layers").json()["total_entries"] == 12
+    assert client.get("/layers").json()["total_entries"] == 14
 
 
 def test_longform_by_length_over_800():
@@ -132,12 +132,12 @@ def test_feed_requires_content_422():
 
 
 def test_sample_vault_entries_are_classifiable():
-    """sample-vault 12 篇正文投喂判定：都有明确层级与理由，不进 inbox。"""
+    """sample-vault 14 篇正文投喂判定：都有明确层级与理由，不进 inbox。"""
     from backend.rules import classify
 
     sample = Path(__file__).resolve().parent.parent / "sample-vault"
     md_files = sorted(sample.rglob("*.md"))
-    assert len(md_files) == 12
+    assert len(md_files) == 14
     for path in md_files:
         text = path.read_text(encoding="utf-8")
         body = text.split("---", 2)[-1].strip() if text.startswith("---") else text.strip()
@@ -168,9 +168,9 @@ def test_apply_true_writes_entry_visible_via_memories():
     raw = (Path(os.environ["MEMLAYERS_SANDBOX_DIR"]) / written).read_text(encoding="utf-8")
     assert "volatility: state" in raw and "shelf_life_days: 30" in raw
     # 沙盒 /layers 计入新条目
-    assert client.get("/layers").json()["total_entries"] == 13
+    assert client.get("/layers").json()["total_entries"] == 15
     l1 = client.get("/memories", params={"layer": "L1"}).json()
-    assert l1["count"] == 8
+    assert l1["count"] == 10
 
 
 def test_apply_twice_creates_unique_paths():

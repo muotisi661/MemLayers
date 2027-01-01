@@ -20,11 +20,11 @@ def _write(tmp_path: Path, name: str, text: str) -> Path:
 
 
 def test_parse_vault_full_sample_count_matches_files():
-    # 实际仓库里 sample-vault 是 12 个 md（设计文档/交接说 11，差在 memory/facts 有 3 个）；
+    # 实际仓库里 sample-vault 是 14 个 md（设计文档/交接说 11，差在 memory/facts 有 5 个）；
     # 口径是「条目数与文件数一致」，这里按实际文件数断言
     md_files = sorted(SAMPLE_VAULT.rglob("*.md"))
     entries = parse_vault(SAMPLE_VAULT, today=TODAY)
-    assert len(md_files) == 12
+    assert len(md_files) == 14
     assert len(entries) == len(md_files)
     # 全量 0 异常
     assert all(e.warnings == [] for e in entries)

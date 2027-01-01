@@ -1,9 +1,9 @@
 {
-  "version": "1.0",
+  "version": "1.1",
   "status": "finalized",
   "created": "2026-12-31",
   "vault": "sample-vault",
-  "description": "MemLayers M6 公开评估集（基于虚构样本库林小满 12 篇）。四类：事实 12 / 跨篇 8 / 冲突 5 / 无依据 5。期望路径均为 sample-vault 下真实文件，路径为相对 vault 的 POSIX 路径。",
+  "description": "MemLayers M6 公开评估集（基于虚构样本库林小满 14 篇）。四类：事实 12 / 跨篇 8 / 冲突 7 / 无依据 5（冲突含 2 道语义型冲突合成样本）。期望路径均为 sample-vault 下真实文件，路径为相对 vault 的 POSIX 路径。",
   "questions": [
     {
       "id": "F01",
@@ -284,6 +284,28 @@
       "category": "no_evidence",
       "question": "林小满的手机号是多少？",
       "expected": []
+    },
+    {
+      "id": "C31",
+      "category": "conflict",
+      "question": "部署脚本现在用的是 rolling-restart 还是 blue-green 方案？",
+      "expected": [
+        {"path": "memory/facts/deploy-strategy-old.md", "title_chain": ["部署策略"]},
+        {"path": "memory/facts/deploy-strategy-new.md", "title_chain": ["部署策略"]}
+      ],
+      "evidence": "改用 blue-green，旧的 rolling-restart 已停用",
+      "conflict": {"old": "memory/facts/deploy-strategy-old.md", "new": "memory/facts/deploy-strategy-new.md", "preferred": "memory/facts/deploy-strategy-new.md"}
+    },
+    {
+      "id": "C32",
+      "category": "conflict",
+      "question": "旧的 rolling-restart 部署方案还在用吗？",
+      "expected": [
+        {"path": "memory/facts/deploy-strategy-old.md", "title_chain": ["部署策略"]},
+        {"path": "memory/facts/deploy-strategy-new.md", "title_chain": ["部署策略"]}
+      ],
+      "evidence": "旧的 rolling-restart 方案已停用，改用 blue-green",
+      "conflict": {"old": "memory/facts/deploy-strategy-old.md", "new": "memory/facts/deploy-strategy-new.md", "preferred": "memory/facts/deploy-strategy-new.md"}
     }
   ]
 }

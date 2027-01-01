@@ -26,7 +26,7 @@ def test_sandbox_initialized_as_copy_of_source():
     data = r.json()
     assert data["active"] is True
     assert data["read_mode"] == "sandbox"
-    assert data["entries"] == 12
+    assert data["entries"] == 14
     assert data["source"] == "sample-vault"
 
 
@@ -59,13 +59,13 @@ def test_read_endpoints_read_sandbox_not_source(monkeypatch):
         "---\ntags: [fact]\nverified: 2026-12-28\n---\n\n# 只在沙盒\n\n正文。\n",
         encoding="utf-8",
     )
-    assert client.get("/layers").json()["total_entries"] == 13
+    assert client.get("/layers").json()["total_entries"] == 15
 
 
 def test_feed_apply_writes_only_sandbox_and_reset_restores():
     """写接口只写沙盒；reset 后沙盒即原件，源全程不变。"""
     before_src = _snapshot(SAMPLE_VAULT)
-    assert client.get("/layers").json()["total_entries"] == 12
+    assert client.get("/layers").json()["total_entries"] == 14
 
     r = client.post(
         "/feed",
@@ -77,7 +77,7 @@ def test_feed_apply_writes_only_sandbox_and_reset_restores():
     written = data["written_path"]
     assert written.startswith("memory/facts/")
     assert client.get(f"/memories/{written}").status_code == 200
-    assert client.get("/layers").json()["total_entries"] == 13
+    assert client.get("/layers").json()["total_entries"] == 15
     # 源逐字节未变
     assert _snapshot(SAMPLE_VAULT) == before_src
 
@@ -85,9 +85,9 @@ def test_feed_apply_writes_only_sandbox_and_reset_restores():
     rr = client.post("/sandbox/reset")
     assert rr.status_code == 200
     rd = rr.json()
-    assert rd["reset"] is True and rd["entries"] == 12
+    assert rd["reset"] is True and rd["entries"] == 14
     assert client.get(f"/memories/{written}").status_code == 404
-    assert client.get("/layers").json()["total_entries"] == 12
+    assert client.get("/layers").json()["total_entries"] == 14
     import os
 
     sandbox = Path(os.environ["MEMLAYERS_SANDBOX_DIR"])
@@ -111,7 +111,7 @@ def test_reset_restores_modified_file():
 def test_sandbox_dir_env_configurable_and_follows_source_change(tmp_path, monkeypatch):
     custom = tmp_path / "custom-sandbox" / "vault"
     monkeypatch.setenv("MEMLAYERS_SANDBOX_DIR", str(custom))
-    assert client.get("/layers").json()["total_entries"] == 12
+    assert client.get("/layers").json()["total_entries"] == 14
     assert custom.is_dir()
     assert (custom / "kernel/KERNEL.md").is_file()
 

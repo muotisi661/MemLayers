@@ -38,7 +38,7 @@ EVAL_SET_PATH = REPO_ROOT / "eval" / "eval-set.json"
 DEFAULT_VAULT = REPO_ROOT / "sample-vault"
 K = 5
 SUPPORTED_CATEGORIES = ("fact", "cross", "conflict")
-CATEGORY_COUNTS = {"fact": 12, "cross": 8, "conflict": 5, "no_evidence": 5}
+CATEGORY_COUNTS = {"fact": 12, "cross": 8, "conflict": 7, "no_evidence": 5}
 
 
 def load_eval_set(path: Path = EVAL_SET_PATH) -> dict:
@@ -71,7 +71,7 @@ def validate_eval_set(
     """校验评估集结构与期望路径存在性，返回问题列表（空列表为通过）。
 
     题量与类型分布可由 `expected_counts` / `expected_total` 覆盖；
-    都不传时沿用公开集 v1.0 口径（30 题，12/8/5/5）。
+    都不传时沿用公开集 v1.1 口径（32 题，12/8/7/5）。
     """
     problems: list[str] = []
     questions = data.get("questions", [])
@@ -124,8 +124,13 @@ def _citation_matched(item: dict, expected_entry: dict) -> bool:
 
 
 def score_question(question: dict, result: dict) -> dict:
-    """对单题结果计算命中情况（纯函数，便于测试）。"""
-    items = result.get("results", [])
+    """对单题结果计算命中情况（纯函数，便于测试）。
+
+    conflict_supplement=true 的冲突补入条目不计入 top-5 召回与引用正确率（不占 top-k 名额），
+    但参与冲突处理正确率判定（调用方能看到对立面）。
+    """
+    all_items = result.get("results", [])
+    items = [it for it in all_items if not it.get("conflict_supplement")]
     top_paths = [it.get("path") for it in items]
     expected = question.get("expected", [])
     expected_paths = [e["path"] for e in expected]
@@ -142,8 +147,14 @@ def score_question(question: dict, result: dict) -> dict:
     conflict = question.get("conflict")
     if conflict:
         old, new, preferred = conflict["old"], conflict["new"], conflict["preferred"]
-        old_item = next((it for it in items if it.get("path") == old), None)
-        new_item = next((it for it in items if it.get("path") == new), None)
+        old_item = next(
+            (it for it in all_items if it.get("path") == old and it.get("conflict_group")),
+            None,
+        )
+        new_item = next(
+            (it for it in all_items if it.get("path") == new and it.get("conflict_group")),
+            None,
+        )
         conflict_correct = bool(
             old_item
             and new_item

@@ -21,16 +21,16 @@ def test_eval_set_validates_schema_and_paths():
     assert data["status"] == "finalized"
     assert validate_eval_set(data, SAMPLE_VAULT) == []
     questions = data["questions"]
-    assert len(questions) == 30
+    assert len(questions) == 32
     cats = [q["category"] for q in questions]
     assert cats.count("fact") == 12
     assert cats.count("cross") == 8
-    assert cats.count("conflict") == 5
+    assert cats.count("conflict") == 7
     assert cats.count("no_evidence") == 5
 
 
 def test_validate_eval_set_custom_counts_and_total(tmp_path: Path):
-    """题量与类型分布可配置；默认口径仍按公开集 30 题校验。"""
+    """题量与类型分布可配置；默认口径仍按公开集 32 题校验。"""
     (tmp_path / "a.md").write_text("# A\n", encoding="utf-8")
     data = {
         "version": "test",
@@ -49,9 +49,9 @@ def test_validate_eval_set_custom_counts_and_total(tmp_path: Path):
             },
         ],
     }
-    # 默认口径（30 题 / 12-8-5-5）不受影响：2 题集仍报错
+    # 默认口径（32 题 / 12-8-7-5）不受影响：2 题集仍报错
     problems = validate_eval_set(data, tmp_path)
-    assert any("题目总数应为 30" in p for p in problems)
+    assert any("题目总数应为 32" in p for p in problems)
     # 自定义分布通过
     assert (
         validate_eval_set(
@@ -189,6 +189,19 @@ def test_score_question_conflict_requires_both_and_preferred():
         "low_confidence": False,
     }
     assert score_question(q, swapped)["conflict_correct"] is False
+
+    # 冲突补入条目：不计入 top-5 召回/引用，但参与冲突处理正确率判定
+    supplemented = {
+        "results": [
+            dict(ok["results"][1], conflict_supplement=False),
+            dict(ok["results"][0], conflict_supplement=True),
+        ],
+        "low_confidence": False,
+    }
+    row = score_question(q, supplemented)
+    assert row["recall_at_5"] == 0.5
+    assert row["citation_correct"] is False
+    assert row["conflict_correct"] is True
 
 
 def test_summarize_aggregates_and_lists_problem_ids():

@@ -99,7 +99,7 @@ def test_rebuild_full_returns_fields(tmp_path: Path):
     ):
         assert key in data, key
     assert data["full_rebuild"] is True
-    assert data["file_count"] == 12
+    assert data["file_count"] == 14
     assert data["chunk_count"] == data["rebuilt_chunks"] > 0
     assert data["skipped_files"] == 0
     assert data["embedding_model"] == "fake/hash-bge-512"
@@ -119,7 +119,7 @@ def test_rebuild_incremental_skips_unchanged(tmp_path: Path):
     assert data["full_rebuild"] is False
     assert data["rebuilt_chunks"] == 0
     assert data["rebuilt_files"] == 0
-    assert data["skipped_files"] == 12
+    assert data["skipped_files"] == 14
     assert data["chunk_count"] == first.chunk_count
     assert emb.calls == []  # 一篇没变，完全不重算向量
 
@@ -148,7 +148,7 @@ def test_rebuild_incremental_only_recomputes_changed_file(tmp_path: Path):
     assert data["full_rebuild"] is False
     assert data["changed_paths"] == ["memory/facts/local-model-port.md"]
     assert data["rebuilt_files"] == 1
-    assert data["skipped_files"] == 11
+    assert data["skipped_files"] == 13
     assert data["removed_files"] == 0
     # 只嵌入了一篇的 chunk，且确实是那一篇
     assert len(emb.calls) == 1
@@ -247,6 +247,8 @@ def test_search_three_modes(built_sample):
         "conflict_group",
         "preferred",
         "conflict_with",
+        "conflict_kind",
+        "conflict_supplement",
     )
     for res in (kw, vec, hyb):
         assert res["count"] == len(res["results"]) > 0
@@ -298,6 +300,70 @@ def test_conflict_not_marked_when_only_one_side_in_topk(built_sample):
     res = search_index(db, "显卡升级计划", k=1, mode="keyword", today=TODAY)
     assert res["results"][0]["path"] == "memory/facts/gpu-plan.md"
     assert res["results"][0]["conflict_group"] is None
+
+
+def test_semantic_conflict_supplement_marks_partner_without_occupying_topk(built_sample):
+    """命中语义冲突一方时补入另一方：补入条目标 conflict_supplement，不占 top-k 名额。"""
+    db, _emb = built_sample
+    res = search_index(db, "部署脚本现在用什么方案？", k=1, mode="keyword", today=TODAY)
+    assert res["conflict_supplement_count"] == 1
+    ranked = [it for it in res["results"] if not it["conflict_supplement"]]
+    supp = [it for it in res["results"] if it["conflict_supplement"]]
+    assert len(ranked) == 1 and len(supp) == 1
+    assert ranked[0]["path"] == "memory/facts/deploy-strategy-new.md"
+    assert supp[0]["path"] == "memory/facts/deploy-strategy-old.md"
+    new, old = ranked[0], supp[0]
+    assert new["conflict_kind"] == "semantic"
+    assert old["conflict_kind"] == "semantic"
+    assert new["conflict_group"] == old["conflict_group"]
+    assert new["preferred"] is True and old["preferred"] is False
+    assert new["conflict_with"] == old["path"]
+    assert old["conflict_with"] == new["path"]
+    assert supp[0]["score"] == 0.0
+
+
+def test_semantic_conflict_detection_false_positive_controls():
+    """语义冲突误报控制：无对立、无跨条目指代、归属/层级排除、等 verified 的 preferred 规则。"""
+    from backend.dream import detect_semantic_conflicts
+    from backend.parser import Layer, MemoryEntry
+
+    def entry(path, content, verified, layer=Layer.L1):
+        return MemoryEntry(
+            id=path,
+            layer=layer,
+            path=path,
+            title=path.rsplit("/", 1)[-1],
+            tags=[],
+            verified=verified,
+            content=content,
+        )
+
+    # 双方都正向（无停用表述）→ 不算冲突
+    a = entry("facts/alpha.md", "# 部署策略\n\nalpha 部署脚本当前使用 `widget-x` 方案。", date(2026, 11, 2))
+    b = entry("facts/beta.md", "# 部署策略\n\nbeta 部署脚本也使用 `widget-x` 方案。", date(2026, 12, 26))
+    assert detect_semantic_conflicts([a, b]) == []
+
+    # 有对立但对立从句未提及对方标题主题词 → 不标注（误报控制）
+    c = entry("facts/alpha.md", "# 部署脚本说明\n\nalpha 模块当前使用 `widget-x` 方案部署脚本。", date(2026, 11, 2))
+    d = entry("facts/beta.md", "# 部署脚本说明\n\nbeta 模块已停用 `widget-x` 方案部署脚本。", date(2026, 12, 26))
+    assert detect_semantic_conflicts([c, d]) == []
+
+    # 归档层不参与语义冲突
+    e = entry("archive/alpha.md", "# 部署策略\n\nalpha 部署脚本使用 `widget-x` 方案。", date(2026, 11, 2), Layer.L3)
+    assert detect_semantic_conflicts([e, b]) == []
+
+    # verified 相同时：宣告停用（负向）的一方为 preferred
+    f = entry("facts/alpha.md", "# alpha 部署策略\n\nalpha 部署脚本当前使用 `widget-x` 方案。", date(2026, 12, 13))
+    g = entry(
+        "facts/beta.md",
+        "# beta 部署策略\n\nbeta 部署说明：`widget-x` 已停用，alpha 部署策略现改用 `widget-y`。",
+        date(2026, 12, 13),
+    )
+    pairs = detect_semantic_conflicts([f, g])
+    assert len(pairs) == 1
+    old, new, kind = pairs[0]
+    assert kind == "semantic"
+    assert old.id == "facts/alpha.md" and new.id == "facts/beta.md"
 
 
 def _make_freshness_vault(tmp_path: Path) -> Path:
@@ -368,14 +434,14 @@ def test_supported_query_not_low_confidence(built_sample):
 
 
 def test_low_confidence_score_thresholds_calibrated_for_rrf_k30():
-    # 2026-12-31 按 RRF k=30 / stale 0.85 尺度重校：hybrid 0.054 / keyword 0.027，
-    # vector 距离阈值不受 k 影响维持 0.558（分布依据见 docs/eval-log.md）
+    # 2027-01-01 用公开集 + 私有集分布复核：hybrid 0.048 / keyword 0.027，
+    # vector 距离阈值维持 0.558（分布依据见 docs/eval-log.md）
     assert RRF_K == 30
-    assert LOW_CONFIDENCE_HYBRID_MIN_SCORE == 0.054
+    assert LOW_CONFIDENCE_HYBRID_MIN_SCORE == 0.048
     assert LOW_CONFIDENCE_KEYWORD_MIN_SCORE == 0.027
     assert LOW_CONFIDENCE_VECTOR_MAX_DISTANCE == 0.558
     t = thresholds()
-    assert t["hybrid_min_score"] == 0.054
+    assert t["hybrid_min_score"] == 0.048
     assert t["keyword_min_score"] == 0.027
     assert t["vector_max_distance"] == 0.558
 
@@ -471,7 +537,7 @@ def test_api_rebuild_and_search(monkeypatch):
     r = client.post("/index/rebuild")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["file_count"] == 12
+    assert body["file_count"] == 14
     assert body["chunk_count"] > 0
     assert body["embedding_model"] == "fake/hash-bge-512"
     assert body["embedding_dim"] == 512
@@ -483,7 +549,7 @@ def test_api_rebuild_and_search(monkeypatch):
     r2 = client.post("/index/rebuild")
     assert r2.status_code == 200
     assert r2.json()["rebuilt_chunks"] == 0
-    assert r2.json()["skipped_files"] == 12
+    assert r2.json()["skipped_files"] == 14
     assert emb2.calls == []
 
     for mode in ("hybrid", "vector", "keyword"):

@@ -4,6 +4,15 @@
 
 ## 未发布
 
+### 语义冲突标注 + 冲突对补入 + 无依据阈值复核
+
+- **语义冲突候选**（`backend/dream.py` `detect_semantic_conflicts`）：在单值冲突（端口/版本/日期/价格/主机）之外新增只读语义冲突检测——同主题（主题词重合 ≥4）+ 同具名键（英文标识符/引号内术语）正负对立（停用/弃用/不再/不要加 vs 当前/实际使用/默认已带）+ 对立从句提及对方标题主题词；归档/会话/快照/画像/索引/变更日志不作冲突源。verified 不同取较新者为 preferred，verified 相同取宣告停用/改动一方。字段兼容原有 `conflict_group` / `preferred` / `conflict_with`，新增 `conflict_kind`、`conflict_supplement` 与响应 `conflict_supplement_count`。
+- **冲突对补入**（`backend/search.py`）：命中冲突一方而另一方不在 top-k 时，以 `conflict_supplement=true`、`score=0.0` 追加到结果末尾，不占 top-k 名额、不参与覆盖率与 Recall@5/引用正确率，仅参与冲突处理正确率判定；双方都在 top-k 时只标注。
+- **合成样本与评估集扩题**：`sample-vault/memory/facts/` 新增 2 篇部署策略合成笔记（旧 `rolling-restart` 被新 `blue-green` 停用替代，无单值冲突）；公开评估集 `eval/eval-set.json` v1.0（30 题）→ v1.1（32 题：12/8/7/5，新增 C31/C32 语义冲突题）；`eval/run_eval.py` 默认题量分布同步，补入条目不计 top-5 口径。
+- **阈值复核**（公开集 + 私有集分布）：`LOW_CONFIDENCE_HYBRID_MIN_SCORE` 0.054 → 0.048（私有集 2 道支持题误拒 0.048538/0.049043 恢复；公开集拒答率 1.0 不变）；keyword 0.027 / vector 距离 0.558 / coverage_min 0.65 复核后维持，未能同时压低私有集无依据漏拒的原因与两边分布数字均记入 `docs/eval-log.md`。
+- **结果**：公开集 v1.1 新基线（32 题，2027-01-01）：keyword Recall@5 0.9259 / 引用 0.8889 / 拒答 1.0 / 冲突 1.0；hybrid 0.9444 / 0.9259 / 1.0 / 1.0；vector 0.9444 / 0.9259 / 1.0 / 1.0（旧 30 题子集同口径复跑无回退）。私有集 20 题（聚合）：冲突正确率 0 → 1.0（三模式）、hybrid 支持题误拒 2 → 0、Recall@5 与拒答率持平（keyword/vector 拒答 0.75 如实保留）；语义冲突误报实测 0（私有 53 条检出 2 对，均为期望冲突对；合成负例 0）。
+- **验证**：全量 **297** 个 pytest 用例通过；`ruff check backend tests eval` 无告警；提交前隐私扫描 0 命中。
+
 ### 评估集校验可配置 + 真实库私有集聚合跑分
 
 - **校验可配置**（`eval/run_eval.py`）：`validate_eval_set` 新增 `expected_counts` / `expected_total` 参数，CLI 新增 `--expected-counts cat=n,...` 与 `--expected-total`，题量与类型分布不再写死 30 题 / 12-8-5-5；不传参数时默认口径与公开集 v1.0 完全一致（`eval/sweep_m7.py` 调用不受影响）。

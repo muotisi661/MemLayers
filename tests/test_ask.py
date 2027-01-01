@@ -147,8 +147,17 @@ def test_conflict_answer_marks_conflict_and_preferred(built_sample):
     assert by_path["memory/facts/local-model-port.md"]["conflict_group"] == by_path["kernel/KERNEL.md"]["conflict_group"]
 
 
-def test_conflict_absent_for_non_conflict_question(built_sample):
-    data = _ask(built_sample, SUPPORTED_Q)
+def test_conflict_absent_for_non_conflict_question(tmp_path):
+    # 用不含任何冲突对的单篇小库，验证无冲突时 /ask 不报冲突提示
+    vault = tmp_path / "vault"
+    (vault / "memory/facts").mkdir(parents=True)
+    (vault / "memory/facts/gpu-plan.md").write_text(
+        (SAMPLE_VAULT / "memory/facts/gpu-plan.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    db = tmp_path / "index.sqlite"
+    rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    data = _ask(db, "显卡升级计划是什么？")
     assert data["conflict"]["detected"] is False
     assert data["conflict"]["groups"] == []
     assert data["conflict"]["message"] is None

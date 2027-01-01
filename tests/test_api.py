@@ -19,12 +19,12 @@ def test_layers_counts_and_chars():
     r = client.get("/layers")
     assert r.status_code == 200
     data = r.json()
-    assert data["total_entries"] == 12
+    assert data["total_entries"] == 14
     by_layer = {row["layer"]: row for row in data["layers"]}
     assert list(by_layer) == ["L0", "L1", "L2", "L3"]
-    # sample-vault: L0=2(kernel/KERNEL.md + kernel/user.md) L1=7 L2=2 L3=1
+    # sample-vault: L0=2(kernel/KERNEL.md + kernel/user.md) L1=9 L2=2 L3=1
     assert by_layer["L0"]["count"] == 2
-    assert by_layer["L1"]["count"] == 7
+    assert by_layer["L1"]["count"] == 9
     assert by_layer["L2"]["count"] == 2
     assert by_layer["L3"]["count"] == 1
     # chars 与 parser 口径一致：各层正文 strip 长度之和
@@ -58,7 +58,7 @@ def test_memories_layer_l1():
     assert r.status_code == 200
     data = r.json()
     assert data["layer"] == "L1"
-    assert data["count"] == 7 == len(data["items"])
+    assert data["count"] == 9 == len(data["items"])
     ids = [it["id"] for it in data["items"]]
     assert all(i.startswith("memory/") for i in ids)
     assert ids == sorted(ids)
@@ -73,7 +73,7 @@ def test_memories_layer_l1():
 def test_memories_without_layer_returns_all():
     data = client.get("/memories").json()
     assert data["layer"] is None
-    assert data["count"] == 12 == len(data["items"])
+    assert data["count"] == 14 == len(data["items"])
 
 
 def test_memories_invalid_layer_422():
@@ -157,7 +157,7 @@ def test_freshness_default_today():
     today = date.today()
     data = client.get("/freshness").json()
     assert data["at"] == today.isoformat()
-    assert data["count"] == 12 == len(data["items"])
+    assert data["count"] == 14 == len(data["items"])
     assert all(set(it) == {"id", "layer", "verified", "age_days", "freshness"} for it in data["items"])
 
 

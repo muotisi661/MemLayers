@@ -4,7 +4,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-当前版本 **v0.4.0** · 293 项测试全绿 · MIT。
+当前版本 **v0.4.0** · 297 项测试全绿 · MIT。
 
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md)
 
@@ -195,7 +195,7 @@ curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=vector"
 curl "http://127.0.0.1:8000/search?q=端口&k=5&mode=keyword"
 ```
 
-检索口径：RRF 融合 `k=30`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.85` / missing `1.0` 并标注缺 verified；冲突对同时进 top-k 时两条都保留，标 `conflict_group` 与 `preferred`（verified 较新者）。`low_confidence` 有两道判定（OR，任一触发即拒答）：① top-1 分数/距离阈值（hybrid top-1 < `0.054`、keyword top-1 < `0.027`、vector top-1 距离 > `0.558`，2026-12-31 评估集校准）；② 查询覆盖率（内容字符覆盖率在返回 top-k 正文与全库正文均 < `0.65`，拦「实体命中但所问属性不在库内」的无依据题）。响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与 `low_confidence_thresholds`，依据见 `docs/eval-log.md`。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
+检索口径：RRF 融合 `k=30`；保鲜降权系数 fresh `1.0` / aging `0.9` / stale `0.85` / missing `1.0` 并标注缺 verified；冲突对分单值型（端口/版本/日期/价格/主机）与语义型（同主题同键正负对立，`conflict_kind=semantic`），命中冲突一方而另一方不在 top-k 时以 `conflict_supplement=true` 补入结果末尾（`score=0`、不占 top-k 名额、不计 Recall@5），双方都标 `conflict_group` 与 `preferred`（verified 较新者；verified 相同以宣告停用/改动一方为准）。`low_confidence` 有两道判定（OR，任一触发即拒答）：① top-1 分数/距离阈值（hybrid top-1 < `0.048`、keyword top-1 < `0.027`、vector top-1 距离 > `0.558`，2027-01-01 公开集 + 私有集分布复核）；② 查询覆盖率（内容字符覆盖率在返回 top-k 正文与全库正文均 < `0.65`，拦「实体命中但所问属性不在库内」的无依据题）。响应回显 `query_coverage` / `library_coverage` / `uncovered_chars` 与 `low_confidence_thresholds`，依据见 `docs/eval-log.md`。索引文件默认 `.sandbox/index.sqlite`（已 `.gitignore`），换模型须重建。
 
 ## M8 问答后端 curl 实测
 
@@ -232,17 +232,17 @@ python -m backend.app
 - 「重建索引」按钮调 `POST /index/rebuild` 并回报 chunk 数 / 重算与跳过篇数 / 模型与维度；
 - 设了 `MEMLAYERS_TOKEN` 时沿用页面已有的 401 令牌弹窗逻辑（`localStorage` 存 `memlayers_token`，请求统一走 `authFetch` 带 `Authorization` 头）。
 
-### 第二期评估结果（评估集 v1.0，30 题，基准日 2026-12-31）
+### 第二期评估结果（评估集 v1.1，32 题，基准日 2027-01-01）
 
-命令：`python eval/run_eval.py --date 2026-12-31 --json eval/results/m8-precal-rescaled.json`（配置快照：RRF k=30 / stale 0.85 / coverage_min 0.65 / bge-small-zh-v1.5 512 维 / 13 chunk）。详细数据见 `docs/eval-log.md`。
+命令：`python eval/run_eval.py --date 2027-01-01 --calibrate --json eval/results/m8-semantic-conflict.json`（配置快照：评估集 v1.1 32 题 = 事实 12 / 跨篇 8 / 冲突 7 / 无依据 5，含 2 道语义冲突合成题；RRF k=30 / stale 0.85 / coverage_min 0.65 / hybrid 分数阈值 0.048 / bge-small-zh-v1.5 512 维 / 14 文件 15 chunk）。详细数据见 `docs/eval-log.md`。
 
 | 模式 | Recall@5 | 引用正确率 | 冲突处理正确率 | 无依据拒答率 | p50 延迟(ms) |
 |---|---|---|---|---|---|
-| hybrid | **0.94** | 0.92 | **1.0** | **1.0** | 7.78 |
-| keyword | 0.92 | 0.88 | 1.0 | 1.0 | 2.34 |
-| vector | 0.92 | 0.88 | 1.0 | 1.0 | 7.11 |
+| hybrid | **0.9444** | 0.9259 | **1.0** | **1.0** | 10.03 |
+| keyword | 0.9259 | 0.8889 | 1.0 | 1.0 | 3.64 |
+| vector | 0.9444 | 0.9259 | 1.0 | 1.0 | 9.5 |
 
-25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19），不在问答层范围。
+27 道支持题 0 误拒；未全命中题号为排序问题（hybrid/vector F12、X19；keyword F12、X13、X19），不在问答层范围。旧 30 题子集同口径复跑无回退（keyword 0.92 / hybrid 0.94 / vector 0.94）。
 
 另有一次私有真实笔记库上的 20 题小样本评估（样本池 50 篇，题目与路径不进仓），三模式聚合数字与口径见 `docs/eval-log.md`「真实库私有集」一节。
 

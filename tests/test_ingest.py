@@ -218,7 +218,7 @@ def test_text_ingest_extractive_creates_pending_without_writing():
     assert task_file.parent == _sandbox().parent / "ingest"
 
     # 默认不落盘：沙盒仍是源副本、sample-vault 零改动、条目数不变
-    assert client.get("/memories").json()["count"] == 12
+    assert client.get("/memories").json()["count"] == 14
     assert _snapshot(SAMPLE_VAULT) == before_source
     sandbox_snapshot = {k: v for k, v in _snapshot(_sandbox()).items() if k != ".memlayers-source"}
     assert sandbox_snapshot == before_source
@@ -522,7 +522,7 @@ def test_approve_writes_sandbox_via_feed_and_keeps_source_untouched():
     assert _snapshot(SAMPLE_VAULT) == before_source
     # 记忆接口能读到新条目（读沙盒）
     memories = client.get("/memories").json()
-    assert memories["count"] == 13
+    assert memories["count"] == 15
     assert any(m["id"] == written for m in memories["items"])
 
     # 状态机：已 approve 不能再 approve / discard

@@ -19,7 +19,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from .dream import detect_conflicts, pick_old_new
+from .dream import detect_conflicts, detect_semantic_conflicts, pick_old_new
 from .embedding import Embedder
 from .indexer import connect
 from .parser import Layer, MemoryEntry, freshness_of
@@ -32,11 +32,14 @@ RRF_K = 30
 # 保鲜降权系数（M7 段2 参数扫描选定，全表与依据见 docs/eval-log.md）
 FRESHNESS_FACTORS = {"fresh": 1.0, "aging": 0.9, "stale": 0.85, "missing": 1.0}
 
-# 无依据降级阈值（2026-12-31 按 RRF k=30 / stale 0.85 尺度重校，依据见 docs/eval-log.md）：
-# 无依据题与支持题分数区间重叠时，以「不误拒 25 道支持题」为上界取阈值
-# （hybrid 支持题 top-1 最低 0.054839 F04 → 阈值 0.054；keyword 最低 0.027419 F04 → 0.027）
-# vector 距离阈值不受 RRF k 影响，复核后维持 0.558（F04 最大距离 0.558）
-LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.054
+# 无依据降级阈值（2027-01-01 用公开集 + 真实库私有集分数分布复核，依据见 docs/eval-log.md）：
+# 公开集与私有集都出现「支持题最低分 vs 无依据题最高分」区间重叠，以「不误拒支持题」为上界取阈值。
+# hybrid：公开集支持题最低 0.054839（F04），私有集支持题最低 0.048538、误拒 2 题（0.048538/0.049043）；
+#   阈值取公开+私有支持题最低分下方三位小数 → 0.048（公开 N27 0.032258 仍低于阈值，拒答率不变；
+#   私有 2 道支持题恢复，其余无依据题仍由覆盖率/分数拦截）。
+# keyword：公开集支持题最低 0.027419（F04），私有集支持题均 0.032258 无误拒 → 维持 0.027。
+# vector 距离阈值不受 RRF k 影响，公开集最大支持距离 0.558（F04）、私有集 0.3825，维持 0.558。
+LOW_CONFIDENCE_HYBRID_MIN_SCORE = 0.048
 LOW_CONFIDENCE_KEYWORD_MIN_SCORE = 0.027
 LOW_CONFIDENCE_VECTOR_MAX_DISTANCE = 0.558
 
@@ -70,8 +73,8 @@ def thresholds() -> dict:
         "keyword_min_score": LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
         "vector_max_distance": LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
         "coverage_min": COVERAGE_MIN,
-        "note": "已用公开评估集无依据题校准（2026-12-31 按 RRF k=30/stale 0.85 重校，docs/eval-log.md）；"
-        "coverage_min 为 M7 段1 新增查询覆盖率判定阈值（与分数阈值 OR）",
+        "note": "已用公开评估集 + 真实库私有集分数/覆盖率分布校准复核（2027-01-01，docs/eval-log.md）；"
+        "coverage_min 为 M7 段1 新增查询覆盖率判定阈值（与分数阈值 OR），复核后维持 0.65",
     }
 
 
@@ -140,25 +143,39 @@ def _vector_candidates(conn, embedder: Embedder, query: str, limit: int) -> tupl
     return ranks, distances
 
 
-def _mark_conflicts(conn, items: list[dict]) -> None:
-    """冲突对标注：仅当冲突双方都出现在本次结果里才标注，不删任何一条。
+def _mark_conflicts(conn, items: list[dict], query: str, today: date) -> int:
+    """冲突对标注 + 对立面补入。
 
-    冲突检测复用 dream 自动口径（L0/L1 同主题同类型单值不同值：端口/版本/日期/价格/主机），
-    数据来源是索引里同路径的全部 chunk 拼回正文，保证与索引状态一致。
+    单值冲突（端口/版本/日期/价格/主机）沿用 dream 自动口径，语义型冲突候选由
+    dream.detect_semantic_conflicts 提供；两者并存，单值优先，同一条目只标一组。
+    命中冲突一方而另一方不在 top-k 时，把另一方以补入条目追加到结果末尾：
+    conflict_supplement=true、不占 top-k 名额、score 记 0（调用方能看到对立面）；
+    双方都在 top-k 时只标注不补入。返回补入条目数。
     """
-    present_paths = {it["path"] for it in items}
-    if len(present_paths) < 2:
-        return
+    ranked_paths = {it["path"] for it in items if not it.get("conflict_supplement")}
+    if not ranked_paths:
+        return 0
     rows = conn.execute(
-        "SELECT path, text, layer, verified, tags, title_chain FROM chunks ORDER BY path, ordinal"
+        "SELECT id, path, title_chain, text, layer, verified, tags, ordinal"
+        " FROM chunks ORDER BY path, ordinal"
     ).fetchall()
     grouped: dict[str, dict] = {}
-    for path, text, layer, verified, tags, title_chain in rows:
+    chunk_rows: dict[str, list[tuple]] = {}
+    for chunk_id, path, title_chain, text, layer, verified, tags, ordinal in rows:
         g = grouped.setdefault(
             path,
-            {"texts": [], "layer": layer, "verified": verified, "tags": tags, "titles": title_chain},
+            {
+                "texts": [],
+                "layer": layer,
+                "verified": verified,
+                "tags": tags,
+                "titles": title_chain,
+            },
         )
         g["texts"].append(text)
+        chunk_rows.setdefault(path, []).append(
+            (int(chunk_id), path, title_chain, text, layer, verified, ordinal)
+        )
 
     entries: list[MemoryEntry] = []
     for path, g in grouped.items():
@@ -174,27 +191,105 @@ def _mark_conflicts(conn, items: list[dict]) -> None:
                 id=path,
                 layer=layer,
                 path=path,
-                title=titles[-1] if titles else path,
+                title=titles[0] if titles else path,
                 tags=tags,
                 verified=verified,
                 content="\n".join(g["texts"]),
             )
         )
 
+    candidates: list[tuple[int, MemoryEntry, MemoryEntry, str]] = []
+    seen_pairs: set[frozenset[str]] = set()
     for a, b, kind in detect_conflicts(entries):
-        if a.id not in present_paths or b.id not in present_paths:
+        pair_key = frozenset((a.id, b.id))
+        if pair_key in seen_pairs:
             continue
         old, new = pick_old_new(a, b)
+        seen_pairs.add(pair_key)
+        candidates.append((0, old, new, kind))
+    for old, new, kind in detect_semantic_conflicts(entries, focus_ids=ranked_paths):
+        pair_key = frozenset((old.id, new.id))
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        candidates.append((1, old, new, kind))
+    # 单值冲突优先，其次语义冲突（同优先级按路径稳定排序，保证结果可复现）
+    candidates.sort(key=lambda t: (t[0], t[1].id, t[2].id))
+
+    query_tokens = content_tokens(query)
+
+    def supplement_item(path: str) -> dict | None:
+        """按查询词覆盖挑该路径最相关的 chunk，构造补入条目（不占 top-k 名额）。"""
+        best: tuple[tuple[int, int, int], tuple] | None = None
+        for row in chunk_rows.get(path, []):
+            cid, _p, _tc, text, _layer, _verified, _ordinal = row
+            overlap = sum(1 for tok in query_tokens if tok in str(text).lower())
+            key = (-overlap, row[6], cid)
+            if best is None or key < best[0]:
+                best = (key, row)
+        if best is None:
+            return None
+        cid, _p, title_chain, text, layer, verified, ordinal = best[1]
+        try:
+            verified_date = date.fromisoformat(verified) if verified else None
+        except ValueError:
+            verified_date = None
+        fresh = freshness_of(verified_date, today)
+        factor = FRESHNESS_FACTORS[fresh.value]
+        return {
+            "chunk_id": cid,
+            "path": path,
+            "ordinal": ordinal,
+            "title_chain": json.loads(title_chain),
+            "snippet": _snippet(text),
+            "layer": layer,
+            "verified": verified_date.isoformat() if verified_date else None,
+            "verified_missing": verified_date is None,
+            "freshness": fresh.value,
+            "freshness_factor": factor,
+            "vector_rank": None,
+            "keyword_rank": None,
+            "vector_distance": None,
+            "rrf_score": 0.0,
+            "score": 0.0,
+            "conflict_group": None,
+            "preferred": None,
+            "conflict_with": None,
+            "conflict_kind": None,
+            "conflict_supplement": True,
+        }
+
+    annotated: set[str] = set()
+    added = 0
+    for _priority, old, new, kind in candidates:
+        if old.id not in ranked_paths and new.id not in ranked_paths:
+            continue
+        if old.id in annotated or new.id in annotated:
+            continue
+        for side in (old, new):
+            if side.id in ranked_paths:
+                continue
+            if any(it["path"] == side.id for it in items):
+                continue
+            sup = supplement_item(side.id)
+            if sup is not None:
+                items.append(sup)
+                added += 1
         group = f"{kind}:{old.id}->{new.id}"
         for it in items:
             if it["path"] == old.id:
                 it["conflict_group"] = group
                 it["preferred"] = False
                 it["conflict_with"] = new.id
+                it["conflict_kind"] = kind
             elif it["path"] == new.id:
                 it["conflict_group"] = group
                 it["preferred"] = True
                 it["conflict_with"] = old.id
+                it["conflict_kind"] = kind
+        annotated.add(old.id)
+        annotated.add(new.id)
+    return added
 
 
 def search_index(
@@ -248,6 +343,7 @@ def search_index(
                 "mode": mode,
                 "count": 0,
                 "results": [],
+                "conflict_supplement_count": 0,
                 "low_confidence": True,
                 "low_confidence_reason": "no_hits",
                 "query_coverage": 0.0,
@@ -300,6 +396,8 @@ def search_index(
                 "conflict_group": None,
                 "preferred": None,
                 "conflict_with": None,
+                "conflict_kind": None,
+                "conflict_supplement": False,
             }
             scored.append((score, rrf, cid, item))
 
@@ -307,10 +405,16 @@ def search_index(
         scored.sort(key=lambda t: (-t[0], -t[1], t[2]))
         items = [t[3] for t in scored[:k]]
 
-        _mark_conflicts(conn, items)
+        _mark_conflicts(conn, items, query, today)
+        supplement_count = sum(1 for it in items if it.get("conflict_supplement"))
 
-        # M7 段1 查询覆盖率：top-k 正文覆盖率（返回证据覆盖面）与全库正文覆盖率（库内是否存在）
-        top_text = "\n".join(str(rows_by_id[it["chunk_id"]][3]) for it in items)
+        # M7 段1 查询覆盖率：top-k 正文覆盖率（返回证据覆盖面）与全库正文覆盖率（库内是否存在）；
+        # 冲突补入条目不算排名证据，不参与覆盖率口径
+        top_text = "\n".join(
+            str(rows_by_id[it["chunk_id"]][3])
+            for it in items
+            if not it.get("conflict_supplement")
+        )
         library_text = "\n".join(r[0] for r in conn.execute("SELECT text FROM chunks").fetchall())
         query_coverage, uncovered_chars = coverage_ratio(query, top_text)
         library_coverage, _ = coverage_ratio(query, library_text)
@@ -340,6 +444,7 @@ def search_index(
         "mode": mode,
         "count": len(items),
         "results": items,
+        "conflict_supplement_count": supplement_count,
         "low_confidence": low,
         "low_confidence_reason": reason,
         "query_coverage": query_coverage,

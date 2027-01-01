@@ -30,7 +30,7 @@ def test_build_index_sample_vault(tmp_path: Path):
     db = tmp_path / "index.sqlite"
     result = build_index(SAMPLE_VAULT, db_path=db, embedder=FakeEmbedder())
     assert db.is_file()
-    assert result.file_count == 12
+    assert result.file_count == 14
     assert result.chunk_count > 0
     assert result.embedding_model == "fake/test-bge-512"
     assert result.embedding_dim == 512
@@ -48,7 +48,7 @@ def test_build_index_sample_vault(tmp_path: Path):
         conn.close()
     # 两路与 chunks 一一对应，同库同事务
     assert chunk_count == fts_count == vec_count == result.chunk_count
-    assert files_count == 12
+    assert files_count == 14
     assert max_len <= CHUNK_MAX_CHARS
 
     # 元数据表记录模型名与维度

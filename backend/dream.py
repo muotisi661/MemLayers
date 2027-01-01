@@ -438,6 +438,226 @@ def pick_old_new(a: MemoryEntry, b: MemoryEntry) -> tuple[MemoryEntry, MemoryEnt
     return _pick_old_new(a, b)
 
 
+# ---------- 语义型冲突候选检测（检索标注用，误报控制优先） ----------
+# 与单值冲突（端口/版本/日期/价格/主机）并存，只输出「候选」供检索标注：
+# - 同主题：主题词重合 >= SEMANTIC_TOPIC_MIN；
+# - 同键对立：两条目共享一个具名键（技术标识符或引号内术语），一侧从句为负向
+#   （停用/弃用/不再/不要加），另一侧从句为正向（当前/实际使用/默认已带），且各自纯对立；
+# - 跨条目指代：对立从句需提及对方条目标题主题词，否则视为擦边提及不标注（误报控制优先）；
+# - 排除 L3 归档、会话记录、快照、用户画像、索引/变更日志等历史或汇总类条目；
+# - verified 不同时以较新者为 preferred；verified 相同（或一方缺失不参与）时以
+#   宣告停用/改动（负向）的一方为 preferred。
+SEMANTIC_TOPIC_MIN = 4
+SEMANTIC_KIND = "semantic"
+
+_SEMANTIC_ASCII_KEY_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{3,}")
+_SEMANTIC_QUOTE_RE = re.compile(r"[`「『“\"]([^`」』”\"\n]{2,40})[`」』”\"]")
+_SEMANTIC_ASCII_TITLE_RE = re.compile(r"[a-z][a-z0-9]{2,}")
+_SEMANTIC_CJK_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_SEMANTIC_STOP_KEYS = frozenset(
+    """the and for with are was were this that from into your you can not but use used using all any has have its
+    http https www com org net html json yaml true false none null readme markdown obsidian hermes windows linux
+    python bash shell power git github repo file files data test tests build install update default config note
+    notes text list item step steps result results output input query search index cache status error warning info
+    support version name title tags link links date time page line code lines doc docs tool tools skill skills
+    agent agents model models local server servers memory vault plugin plugins source target run runs running
+    times 2026 2025 2024 2027 set bin path node npm cron gateway dream patch commit main read ref curl url api
+    key token failed prompt active available default_model auto type call chat provider fallback profile launch
+    master facts verified verify length restart bench grep push scratch terminal powershell""".split()
+)
+_SEMANTIC_EXCLUDE_PARTS = ("session-notes/", "context-snapshots/", "user-profiles/", "archive/")
+_SEMANTIC_META_NAMES = frozenset({"index.md", "changelog.md"})
+# 负向（停用/弃用）与正向（当前在用）表述的预编译匹配（位置邻近判定，避免按 key 编译正则拖慢查询）
+_SEMANTIC_CEASE_RE = re.compile(r"不再|已停用|已停止|已停|停用|已弃用|弃用|已废弃|废弃|已下线|下线|作废|淘汰")
+_SEMANTIC_DIRECTIVE_RE = re.compile(r"(?:不要|禁止|别|勿)[ ]*(?:加|用|使用|开|开启|装)")
+_SEMANTIC_STRONG_AFF_RE = re.compile(
+    r"当前|目前|实际|推荐|首选|使用|采用|启用|开启|已带|已开|已配|已接入|正在用|继续用"
+)
+_SEMANTIC_DEFAULT_RE = re.compile(r"默认")
+_SEMANTIC_AFTER_AFF_RE = re.compile(
+    r"默认|当前|目前|实际|推荐|首选|使用|采用|启用|开启|已带|已开|已配|正在用|命中|正常"
+)
+
+
+def _semantic_key_spans(clause_lower: str) -> list[tuple[str, int, int]]:
+    """从句内提取候选键及其位置范围（英文标识符 / 引号内术语）。"""
+    spans: list[tuple[str, int, int]] = []
+    for m in _SEMANTIC_ASCII_KEY_RE.finditer(clause_lower):
+        raw = m.group(0)
+        tok = raw.strip(".-_")
+        if len(tok) < 4 or tok in _SEMANTIC_STOP_KEYS:
+            continue
+        lead = len(raw) - len(raw.lstrip(".-_"))
+        spans.append((tok, m.start() + lead, m.end() - (len(raw) - len(raw.rstrip(".-_")))))
+    for m in _SEMANTIC_QUOTE_RE.finditer(clause_lower):
+        tok = m.group(1).strip()
+        if (
+            2 <= len(tok) <= 30
+            and re.search(r"[A-Za-z\u4e00-\u9fff]", tok)
+            and tok not in _SEMANTIC_STOP_KEYS
+        ):
+            spans.append((tok, m.start(1), m.end(1)))
+    return spans
+
+
+def semantic_key_tokens(text: str) -> set[str]:
+    """语义冲突候选的键：英文技术标识符 + 引号/反引号内术语（长度受限、去通用词）。"""
+    keys: set[str] = set()
+    for m in _SEMANTIC_ASCII_KEY_RE.finditer(text or ""):
+        tok = m.group(0).strip(".-_").lower()
+        if len(tok) >= 4 and tok not in _SEMANTIC_STOP_KEYS:
+            keys.add(tok)
+    for m in _SEMANTIC_QUOTE_RE.finditer(text or ""):
+        tok = m.group(1).strip().lower()
+        if (
+            2 <= len(tok) <= 30
+            and re.search(r"[A-Za-z\u4e00-\u9fff]", tok)
+            and tok not in _SEMANTIC_STOP_KEYS
+        ):
+            keys.add(tok)
+    return keys
+
+
+def _semantic_title_tokens(entry: MemoryEntry) -> set[str]:
+    """条目标题主题词：文件名主干 + 首个标题的英文词与中文二字组。"""
+    stem = Path(entry.path).stem
+    text = f"{stem} {entry.title or ''}".lower()
+    toks = set(_SEMANTIC_ASCII_TITLE_RE.findall(text))
+    for run in _SEMANTIC_CJK_RE.findall(text):
+        toks.update(run[i : i + 2] for i in range(len(run) - 1))
+    return {t for t in toks if len(t) >= 2 and t not in _SEMANTIC_STOP_KEYS}
+
+
+def _semantic_clauses(text: str) -> list[str]:
+    return [c.strip() for c in re.split(r"[。！？；;\n]", text or "") if c.strip()]
+
+
+def _semantic_profile(content: str) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """单条目语义画像：按共享键累积负向/正向从句（每条目只扫一遍，位置邻近判定）。"""
+    neg: dict[str, list[str]] = {}
+    aff: dict[str, list[str]] = {}
+    for clause in _semantic_clauses(content):
+        low = clause.lower()
+        cease = [(m.start(), m.end()) for m in _SEMANTIC_CEASE_RE.finditer(low)]
+        directive = [(m.start(), m.end()) for m in _SEMANTIC_DIRECTIVE_RE.finditer(low)]
+        strong = [(m.start(), m.end()) for m in _SEMANTIC_STRONG_AFF_RE.finditer(low)]
+        default = [(m.start(), m.end()) for m in _SEMANTIC_DEFAULT_RE.finditer(low)]
+        after = [(m.start(), m.end()) for m in _SEMANTIC_AFTER_AFF_RE.finditer(low)]
+        for key, ks, ke in _semantic_key_spans(low):
+            is_neg = any(
+                (0 <= ks - e <= 10) or (0 <= s - ke <= 10) for s, e in cease
+            ) or any(0 <= ks - e <= 20 for s, e in directive)
+            is_aff = (
+                any((0 <= ks - e <= 20) or (0 <= s - ke <= 12) for s, e in strong)
+                or any(0 <= ks - e <= 10 for s, e in default)
+                or any(0 <= s - ke <= 12 for s, e in after)
+            )
+            if is_neg:
+                neg.setdefault(key, []).append(clause)
+            if is_aff:
+                aff.setdefault(key, []).append(clause)
+    return neg, aff
+
+
+def _semantic_excluded(entry: MemoryEntry) -> bool:
+    """语义冲突候选不取归档/会话/快照/画像/索引与变更日志等历史或汇总条目。"""
+    if entry.layer == Layer.L3:
+        return True
+    if Path(entry.path).name in _SEMANTIC_META_NAMES:
+        return True
+    posix = entry.path.replace("\\", "/")
+    return any(part in posix for part in _SEMANTIC_EXCLUDE_PARTS)
+
+
+def detect_semantic_conflicts(
+    entries: list[MemoryEntry], focus_ids: set[str] | list[str] | None = None
+) -> list[tuple[MemoryEntry, MemoryEntry, str]]:
+    """语义型冲突候选（只读）。返回 (old, new, "semantic")，new 为 preferred。
+
+    ``focus_ids`` 非空时只比对至少一方命中的条目对（检索时只需给 top-k 补对立面，
+    避免全库两两扫描拖慢查询延迟）。
+    """
+    focus = set(focus_ids) if focus_ids is not None else None
+    usable = [e for e in entries if not _semantic_excluded(e) and e.verified]
+    if not usable:
+        return []
+    keysets = {id(e): semantic_key_tokens(e.content) for e in usable}
+    keywords = {id(e): _keywords(e.content) for e in usable}
+    titles = {id(e): _semantic_title_tokens(e) for e in usable}
+    profiles: dict[int, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+    focus_key_sets: dict[int, set[str]] = {}
+    if focus is not None:
+        for entry in usable:
+            if entry.id in focus:
+                prof = _semantic_profile(entry.content)
+                profiles[id(entry)] = prof
+                focus_key_sets[id(entry)] = set(prof[0]) | set(prof[1])
+
+    def profile(entry: MemoryEntry) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        cached = profiles.get(id(entry))
+        if cached is None:
+            cached = _semantic_profile(entry.content)
+            profiles[id(entry)] = cached
+        return cached
+
+    pairs: list[tuple[MemoryEntry, MemoryEntry, str]] = []
+    for i in range(len(usable)):
+        a = usable[i]
+        for j in range(i + 1, len(usable)):
+            b = usable[j]
+            if focus is not None:
+                if a.id not in focus and b.id not in focus:
+                    continue
+            if len(keywords[id(a)] & keywords[id(b)]) < SEMANTIC_TOPIC_MIN:
+                continue
+            shared = keysets[id(a)] & keysets[id(b)]
+            if not shared:
+                continue
+            if focus is not None:
+                # 预筛：共享键必须命中焦点条目自身出现过的正/负向键，否则无需构建对方画像
+                focus_entry = a if a.id in focus else b
+                if not (shared & focus_key_sets[id(focus_entry)]):
+                    continue
+            pa_neg, pa_aff = profile(a)
+            pb_neg, pb_aff = profile(b)
+            # 纯对立：一侧只有负向从句、另一侧只有正向从句（同一键不得两侧都出现相反表述）
+            a_pure_neg = set(pa_neg) - set(pa_aff)
+            a_pure_aff = set(pa_aff) - set(pa_neg)
+            b_pure_neg = set(pb_neg) - set(pb_aff)
+            b_pure_aff = set(pb_aff) - set(pb_neg)
+            direct_a = sorted(shared & a_pure_neg & b_pure_aff)
+            direct_b = sorted(shared & b_pure_neg & a_pure_aff)
+            if direct_a and direct_b:
+                continue  # 双向互相矛盾，存疑不标（误报控制）
+            if not direct_a and not direct_b:
+                continue
+            direction = "a_neg_b_aff" if direct_a else "b_neg_a_aff"
+            hit_keys = direct_a or direct_b
+            cross = 0
+            for key in hit_keys:
+                if direction == "a_neg_b_aff":
+                    aff_text = " ".join(pb_aff[key]).lower()
+                    neg_text = " ".join(pa_neg[key]).lower()
+                    cross += sum(1 for t in titles[id(a)] if t in aff_text)
+                    cross += sum(1 for t in titles[id(b)] if t in neg_text)
+                else:
+                    aff_text = " ".join(pa_aff[key]).lower()
+                    neg_text = " ".join(pb_neg[key]).lower()
+                    cross += sum(1 for t in titles[id(b)] if t in aff_text)
+                    cross += sum(1 for t in titles[id(a)] if t in neg_text)
+            if cross < 1:
+                continue
+            if a.verified and b.verified and a.verified != b.verified:
+                old, new = _pick_old_new(a, b)
+            else:
+                # verified 相同：以宣告停用/改动（负向从句）的一方为 preferred
+                neg_entry = a if direction == "a_neg_b_aff" else b
+                aff_entry = b if neg_entry is a else a
+                old, new = aff_entry, neg_entry
+            pairs.append((old, new, SEMANTIC_KIND))
+    return pairs
+
+
 def build_plan(vault: Path, ids: list[str] | None = None) -> DreamPlan:
     """读 vault 生成归并预览（不写盘）。ids 为空则自动检测冲突对。"""
     entries = parse_vault(vault)

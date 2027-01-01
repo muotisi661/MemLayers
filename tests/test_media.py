@@ -431,7 +431,7 @@ def test_download_failure_keeps_failed_task_and_hints_manual_feed(monkeypatch):
     assert failed_list["items"][0]["id"] == task_id
     assert failed_list["items"][0]["error_stage"] == "download"
     # 不落盘、不静默
-    assert client.get("/memories").json()["count"] == 12
+    assert client.get("/memories").json()["count"] == 14
     assert _snapshot(SAMPLE_VAULT) == before_source
     # 非 pending 不能 approve/discard
     assert client.post(f"/ingest/{task_id}/approve").status_code == 409
