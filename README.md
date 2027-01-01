@@ -226,6 +226,85 @@ python -m backend.app
 
 25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19），不在问答层范围。
 
+## MCP 接入（只读，stdio）
+
+MemLayers 提供只读 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端经五件只读工具检索与问答记忆库。**不含写工具、不暴露 resources**，写入仍只走 REST 写接口。
+
+启动命令（客户端拉起时用同一条命令，不需要先启动 HTTP 服务）：
+
+```bash
+python -m backend.mcp_server
+```
+
+配置沿用现有环境变量，不新增配置文件：`MEMLAYERS_VAULT`（默认 `sample-vault/`）、`MEMLAYERS_SANDBOX_DIR`、`MEMLAYERS_INDEX_PATH`、`MEMLAYERS_LLM_*`（见上文「环境变量」）。默认读写都落沙盒副本，源 vault 只读；索引（默认 `.sandbox/index.sqlite`）需先用 `python -m backend.app` 启动后调一次 `POST /index/rebuild` 生成，否则检索与问答返回索引未建立的明确错误。
+
+### 工具一览
+
+| 工具 | 参数 | 返回语义 |
+|---|---|---|
+| `search_memories` | `query`（str，必填）；`k`（int，默认 5）；`mode`（`hybrid`/`vector`/`keyword`，默认 `hybrid`） | 检索分层记忆库，返回 chunk 列表：`path`/`title_chain`/`snippet`/`layer`/`verified`/`freshness`，冲突标注 `conflict_group`/`preferred`/`conflict_with`，以及 `low_confidence`。字段与 `GET /search` 一致 |
+| `ask_memory` | `question`（str，必填）；`k`（int，默认 5） | 带引用的问答：`answer`/`citations`/`conflict`/`low_confidence`/`mode`/`degraded`。字段与 `POST /ask` 一致 |
+| `list_layers` | 无 | 四层概览：每层条目数与字符占用，L0 拆 `KERNEL.md` / `user.md` 子项配额与占用率。与 `GET /layers` 一致 |
+| `get_memory` | `id`（str，必填；相对 vault 的路径，如 `memory/facts/local-model-port.md`） | 单条详情：`id`/`title`/`tags`/`verified`/`freshness`/`content`/`path`/`warnings`，`freshness` 按当前日期现算；不存在返回错误。与 `GET /memories/{id}` 一致 |
+| `freshness_report` | 无 | 保鲜报告：每条记忆的 `verified`/`age_days`/`freshness` 与汇总计数，按当天现算。与 `GET /freshness` 一致 |
+
+### 口径（原样透传，不二次加工）
+
+- **冲突以 `preferred` 为准**：冲突对双命中时两条都保留，`conflict_group` 标记分组、`preferred` 指向 verified 较新者，其余为被取代条目；`ask_memory` 在回答与引用中标注该关系。
+- **`low_confidence` 即拒答**：为真表示库内证据不足，`ask_memory` 确定性拒答「不知道」并附带最接近出处，**不得编造或补全**；`search_memories` 命中带 `low_confidence` 时同样只作线索、不得当作确定结论。
+- 无索引时报明确错误（不是空结果），先建索引再调 `search_memories` / `ask_memory`。
+
+### Claude Code 配置
+
+项目根目录 `.mcp.json`（路径与用户名均为占位符，按需替换）：
+
+```json
+{
+  "mcpServers": {
+    "memlayers": {
+      "command": "<venv 内 python 的绝对路径，如 /path/to/MemLayers/.venv/bin/python>",
+      "args": ["-m", "backend.mcp_server"],
+      "cwd": "<MemLayers 仓库路径，如 /path/to/MemLayers>",
+      "env": {}
+    }
+  }
+}
+```
+
+默认 `env` 留空即用仓库自带的 `sample-vault/`。**指向真实记忆库时须显式配置**（`sample-vault/` 只是演示样本）：
+
+```json
+"env": { "MEMLAYERS_VAULT": "<你的真实 vault 绝对路径>" }
+```
+
+> 提醒：MCP 侧只有只读工具，但指向真实库前请确认该目录无其它写入方；用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。
+
+### Cursor 配置
+
+`~/.cursor/mcp.json`（全局）或项目 `.cursor/mcp.json`（仅本项目），结构与 Claude Code 相同：
+
+```json
+{
+  "mcpServers": {
+    "memlayers": {
+      "command": "<venv 内 python 的绝对路径>",
+      "args": ["-m", "backend.mcp_server"],
+      "cwd": "<MemLayers 仓库路径>",
+      "env": {
+        "MEMLAYERS_VAULT": "<你的真实 vault 绝对路径；留空则用仓库自带 sample-vault>"
+      }
+    }
+  }
+}
+```
+
+### stdio 说明
+
+- 客户端通过 stdio 直接拉起子进程，协议消息只走 stdout，日志全部走 stderr（无启动横幅、无 `print`），不要在同一终端手动交互运行。
+- 依赖已锁在 `requirements.txt` / `pyproject.toml`（`mcp==2.4.1`），先 `pip install -r requirements.txt` 再配置客户端。
+- 环境变量不会继承客户端的 shell：`MEMLAYERS_*` 要写进配置的 `env` 块，路径用绝对路径（`cwd` 依客户端而异）。
+- 若配了 `MEMLAYERS_LLM_*`，`ask_memory` 走 LLM 生成；未配或调用失败时自动摘录式降级（`mode=extractive`），与 REST 一致。
+
 ## 安全说明
 
 - **默认仅本机可用**：服务默认只监听 `127.0.0.1`，不设 token 时所有接口对回环地址开放，适合本地个人使用与演示。
