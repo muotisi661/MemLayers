@@ -819,9 +819,8 @@ def post_ingest_approve(task_id: str) -> dict:
     return approve_ingest(task_id)
 
 
-@app.post("/ingest/{task_id}/discard")
-def post_ingest_discard(task_id: str) -> dict:
-    """丢弃待审任务：只改任务状态为 discarded，不写记忆库。"""
+def discard_ingest(task_id: str) -> dict:
+    """丢弃待审任务：只改任务状态为 discarded，不写记忆库（REST 与 CLI 共用）。"""
     with write_lock():
         task = _ingest_or_http(task_id)
         if task.get("status") != "pending":
@@ -834,6 +833,12 @@ def post_ingest_discard(task_id: str) -> dict:
         task["updated_at"] = now
         task["discard"] = {"discarded_at": now}
         return _ingest_save_or_http(task)
+
+
+@app.post("/ingest/{task_id}/discard")
+def post_ingest_discard(task_id: str) -> dict:
+    """丢弃待审任务：只改任务状态为 discarded，不写记忆库。"""
+    return discard_ingest(task_id)
 
 
 @app.get("/health")

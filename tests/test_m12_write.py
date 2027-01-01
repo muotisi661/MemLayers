@@ -1,8 +1,8 @@
 """M12 测试：写工具开关、并发锁、apply 前冲突重检、MCP 写工具（feed_memory / dream_preview / dream_apply）。
 
 覆盖：
-- MEMLAYERS_MCP_WRITE 开关：未设/非 1 → 五件只读；=1 → 八件（含 feed_memory / dream_preview /
-  dream_apply），含真实 stdio 子进程握手两种状态；
+- MEMLAYERS_MCP_WRITE 开关：未设/非 1 → 五件只读；=1 → 十件（含 feed_memory / dream_preview /
+  dream_apply，以及 M15 的 ingest_url / list_pending），含真实 stdio 子进程握手两种状态；
 - feed_memory：判定口径、写入沙盒与 REST POST /feed 逐字段一致，apply=false 不落盘；
 - dream_preview：只读预览不落盘、不改库，返回 fingerprint；
 - dream_apply：preview→apply 指纹命中正常改写沙盒、expected 不符拒绝零改写、省略 expected 兼容路径、
@@ -33,7 +33,13 @@ SAMPLE_VAULT = Path(__file__).resolve().parent.parent / "sample-vault"
 OLD_ID = "kernel/KERNEL.md"
 NEW_ID = "memory/facts/local-model-port.md"
 READ_TOOLS = {"search_memories", "ask_memory", "list_layers", "get_memory", "freshness_report"}
-WRITE_TOOLS = {"feed_memory", "dream_preview", "dream_apply"}
+WRITE_TOOLS = {
+    "feed_memory",
+    "dream_preview",
+    "dream_apply",
+    "ingest_url",
+    "list_pending",
+}
 client = TestClient(app)
 
 
@@ -86,7 +92,7 @@ def test_write_enabled_flag_parsing(monkeypatch, value, expected):
 
 
 def test_tools_count_switch_off_and_on(monkeypatch):
-    """开关关五件、开关开八件；默认（模块级 server）在未设开关时只有只读五件。"""
+    """开关关五件、开关开十件；默认（模块级 server）在未设开关时只有只读五件。"""
     monkeypatch.delenv("MEMLAYERS_MCP_WRITE", raising=False)
     assert _list_names(create_server()) == READ_TOOLS
     assert _list_names(mcp_server.server) == READ_TOOLS
@@ -153,7 +159,7 @@ def _stdio_names(extra_env: dict, sandbox: Path) -> set[str]:
 
 
 def test_stdio_subprocess_respects_write_switch(tmp_path):
-    """真实 stdio 子进程：未设/设 0 仍是只读五件；MEMLAYERS_MCP_WRITE=1 为八件。"""
+    """真实 stdio 子进程：未设/设 0 仍是只读五件；MEMLAYERS_MCP_WRITE=1 为十件。"""
     assert _stdio_names({}, tmp_path / "vault_a") == READ_TOOLS
     assert _stdio_names({"MEMLAYERS_MCP_WRITE": "0"}, tmp_path / "vault_b") == READ_TOOLS
     assert _stdio_names({"MEMLAYERS_MCP_WRITE": "1"}, tmp_path / "vault_c") == READ_TOOLS | WRITE_TOOLS

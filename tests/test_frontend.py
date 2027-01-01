@@ -206,3 +206,62 @@ def test_index_wires_ask_api_and_renders_answer_blocks():
     assert "ask-panel" in html
     # 引用路径点击可展开条目详情
     assert "openDetail(id)" in html
+
+
+def test_index_has_review_section_and_card_anchors():
+    """M15：摄入待审区锚点（刷新/列表/空态/反馈）；卡片要素：标题、要点、来源、mode 徽标、相似与冲突、阶段耗时。"""
+    html = client.get("/").text
+    assert 'data-anchor="review"' in html
+    assert 'id="review-refresh"' in html
+    assert 'id="review-list"' in html
+    assert 'id="review-empty"' in html
+    assert 'id="review-feedback"' in html
+    assert "暂无待审任务" in html
+    # 确认（approve）/丢弃（discard）按钮文案
+    assert "确认入库" in html
+    assert "丢弃" in html
+    for token in (
+        "review-title",
+        "review-points",
+        "review-source",
+        "review-mode",
+        "review-flag similar",
+        "review-flag conflict",
+        "阶段耗时",
+        "mode: extractive 摘录式",
+        "mode: llm 生成",
+    ):
+        assert token in html, token
+
+
+def test_index_wires_review_apis_and_failed_cards():
+    """M15：待审区调 GET /ingest 与逐条详情；approve/discard 走现有 API 与 authFetch；空态与 failed 卡片可见。"""
+    html = client.get("/").text
+    assert "getJSON('/ingest')" in html
+    assert "'/ingest/' + encodeURIComponent(t.id)" in html
+    assert "postJSON('/ingest/' + encodeURIComponent(id) + '/approve')" in html
+    assert "postJSON('/ingest/' + encodeURIComponent(id) + '/discard')" in html
+    assert "authFetch(" in html
+    # 空态展示与 approve 后刷新条目表/四层板
+    assert "renderReview([])" in html
+    assert "loadReview()" in html
+    assert "refreshData()" in html
+    # failed 任务卡片：错误码 + 阶段 + 降级提示（hint），不隐藏失败任务
+    assert "review-card failed" in html
+    assert "错误码" in html
+    assert "降级提示" in html
+    assert "err.code" in html and "err.stage" in html and "err.hint" in html
+    assert "t.status === 'failed'" in html
+
+
+def test_review_mobile_no_overflow_rules():
+    """M15：待审区 390px 不溢出防线：窄屏面板 padding、卡片单列头部、按钮平分、长文本断行。"""
+    html = client.get("/").text
+    assert ".review-card-actions .btn" in html
+    assert "flex: 1 1 auto" in html
+    assert ".review-title" in html and "overflow-wrap: anywhere" in html
+    assert ".review-source" in html and "word-break: break-all" in html
+    block = html.split("@media (max-width: 520px)", 1)[1].split("</style>", 1)[0]
+    assert ".review-panel" in block
+    assert ".review-card-actions .btn" in block
+    assert ".review-card-head { flex-direction: column" in block

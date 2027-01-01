@@ -297,9 +297,57 @@ pip install -e ".[media]"          # 等价于 pip install -r requirements-media
 - 素材音频走全链（真实 yt-dlp 下载 0.9s → ffmpeg 抽音频 0.3s → faster-whisper `large-v3` CPU `int8` 转写 227.7s / 235.0s ≈ **1.03× 实时**，137 段、1363 字、语言置信度 0.9986 → refine 13.7s（本地 LLM 返回非 JSON，按既有口径摘录式降级）→ 预检 0.5s，4 相似 / 2 冲突只标注不拦截）：任务 `pending` 只进待审，未落盘。
 - 模型权重来源官方 HF `Systran/faster-whisper-large-v3` 锁定 revision；本机因 HF Hub 客户端断流改为按同 revision 用 curl 预取到本地模型目录，用 `MEMLAYERS_ASR_MODEL=<本地目录>` 指过去（默认未设该变量时从 HF 拉同 revision）。
 
+## M15 摄入待审：前端待审区 + CLI + MCP ingest 工具
+
+摄入仍是「先审后入」：建任务 → `pending` 待审 → 人工 `approve` 才落沙盒（`discard` 只改状态）。M15 给这条流水线补上三处入口，口径与 REST 完全一致；不发版（攒版，版本号仍 `0.3.0`）。
+
+### 前端待审区
+
+页面「投喂判定」下方新增「摄入待审」玻璃面板（沿用同一套液态玻璃 token，无构建、无外链）：
+
+- 待审卡片：标题、候选要点（`draft.points`）、来源（`source`）、mode 徽标（`llm` 绿 / `extractive` 摘录式并带 `degrade_reason` 降级原因）、建议层级、相似与冲突标注（预检 `similar` 路径+分数、`conflicts` 说明，只标注不拦截）、阶段耗时（`stages[]` 每阶段名/状态/耗时）；
+- 「确认入库」→ `POST /ingest/{id}/approve`（后端写锁内走 `run_feed(apply=True)` 落沙盒，approve 后刷新四层板/条目表/保鲜计数）；「丢弃」→ `POST /ingest/{id}/discard`（只改状态）；均走现有 `authFetch`，设了 `MEMLAYERS_TOKEN` 时沿用 401 令牌弹窗；
+- 空态明确提示（暂无待审任务）；`failed` 任务不隐藏，单独红色卡片展示错误码、失败阶段、原因与降级提示（`error.code`/`stage`/`message`/`hint`）及已耗阶段；
+- 390px 窄屏单列、卡片头部纵向排布、按钮平分、长 URL/路径断行不溢出（`overflow-wrap: anywhere`）。
+
+### CLI（`python -m backend.ingest_cli`）
+
+直连后端逻辑、不经 HTTP（approve 复用 `app.approve_ingest`、discard 复用 `app.discard_ingest`、建任务复用 `app.post_ingest`），口径与 REST `/ingest*` 一致；中文简洁输出，退出码 0 成功 / 1 失败：
+
+```bash
+python -m backend.ingest_cli list                      # 待审列表（默认 pending）
+python -m backend.ingest_cli list --status failed      # 其他状态：approved/discarded/failed/all
+python -m backend.ingest_cli show <task_id>            # 详情：要点/来源/预检相似冲突/阶段耗时/失败原因/回执
+python -m backend.ingest_cli approve <task_id>         # 确认入库（落沙盒副本）
+python -m backend.ingest_cli discard <task_id>         # 丢弃（只改状态）
+python -m backend.ingest_cli add "<url 或 文本>" [--title 标题]   # http(s):// 开头按 url 投喂，其余按 text
+```
+
+| 子命令 | 说明 |
+|---|---|
+| `list [--status]` | 待审任务列表（`mode`、建议层级、相似/冲突计数、耗时） |
+| `show <id>` | 候选要点、来源、预检相似/冲突明细、阶段耗时、failed 错误码+降级提示、approve/discard 回执 |
+| `approve <id>` | 同 `POST /ingest/{id}/approve`：写锁内 `run_feed(apply=True)` 落沙盒 |
+| `discard <id>` | 同 `POST /ingest/{id}/discard`：只改状态 |
+| `add <url\|text>` | 同 `POST /ingest`：`http(s)://` 开头按 `url`，其余按 `text` |
+
+错误文案与 REST 同口径（404 任务不存在 / 400 id 非法 / 409 仅 pending 可操作 / 抓取失败带错误码与降级建议）。
+
+### MCP ingest 工具（仅 `MEMLAYERS_MCP_WRITE=1` 注册）
+
+- `ingest_url(url)`：薄封装 `POST /ingest`，只建 `pending` 待审任务，**不写入记忆库**；
+- `list_pending()`：薄封装 `GET /ingest?status=pending`，看待审摘要；
+- **不暴露 approve/discard**：批准留给人（网页面板 / REST / CLI），工具描述与 server instructions 写明；开关关仍只有五件只读工具，开关开为十件（只读五件 + 写工具五件）。
+
+### 批准口径（三处一致）
+
+1. 建任务（REST `POST /ingest` / CLI `add` / MCP `ingest_url`）→ `status=pending`，只写 `.sandbox/ingest/`，默认不落盘记忆库；
+2. 人工审核（前端待审卡片 / CLI `show` / MCP `list_pending` 看待审）；
+3. 人工批准（前端「确认入库」/ CLI `approve` / REST `POST /ingest/{id}/approve`）才在写锁内走 `run_feed(apply=True)` 写沙盒副本；`discard` 只改状态；`failed` 任务 409 拒绝 approve/discard，保留错误码与降级提示可查。
+
 ## MCP 接入（stdio；v0.3.0 只读，写工具默认关闭）
 
-MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；M12 的写工具（`feed_memory` / `dream_preview` / `dream_apply`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
+MemLayers 提供 MCP server（官方 Python SDK `mcp==2.4.1`，stdio 传输），让 Claude Code、Cursor 等 MCP 客户端直接操作分层记忆库。**默认只读**：未设开关时只注册五件只读工具检索与问答记忆库，**不暴露 resources**，写入仍只走 REST 写接口；写工具（M12 的 `feed_memory` / `dream_preview` / `dream_apply`，M15 的 `ingest_url` / `list_pending`）需显式设置 `MEMLAYERS_MCP_WRITE=1` 才注册（见下文「写工具（默认关闭）」）。
 
 启动命令（客户端拉起时用同一条命令，不需要先启动 HTTP 服务）：
 
@@ -325,9 +373,9 @@ python -m backend.mcp_server
 - **`low_confidence` 即拒答**：为真表示库内证据不足，`ask_memory` 确定性拒答「不知道」并附带最接近出处，**不得编造或补全**；`search_memories` 命中带 `low_confidence` 时同样只作线索、不得当作确定结论。
 - 无索引时报明确错误（不是空结果），先建索引再调 `search_memories` / `ask_memory`。
 
-### 写工具（默认关闭，`MEMLAYERS_MCP_WRITE=1` 启用，M12 新增）
+### 写工具（默认关闭，`MEMLAYERS_MCP_WRITE=1` 启用，M12 新增、M15 补摄入两件）
 
-写工具**默认关闭**：启动子进程时环境变量 `MEMLAYERS_MCP_WRITE` 未设或不为 `1`（`0`、`true` 等都算关）时，`tools/list` 仍只有上面五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册三件写工具（共八件）：
+写工具**默认关闭**：启动子进程时环境变量 `MEMLAYERS_MCP_WRITE` 未设或不为 `1`（`0`、`true` 等都算关）时，`tools/list` 仍只有上面五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册五件写工具（共十件：M12 的 `feed_memory` / `dream_preview` / `dream_apply` + M15 的 `ingest_url` / `list_pending`）：
 
 ```json
 "env": { "MEMLAYERS_MCP_WRITE": "1" }
@@ -338,6 +386,8 @@ python -m backend.mcp_server
 | `feed_memory` | `text`（str，必填）；`title`（str，可选）；`apply`（bool，默认 `true`） | 投喂一条记忆，薄封装 `run_feed`，与 `POST /feed` 逐字段一致。判定口径：规则引擎顺序命中即停（易腐值 → L1 facts；约束/偏好祈使 → L0 候选 `kernel/KERNEL.md`；流程/步骤 → L1 procedures；长文 >800 字或链接+出处 → L2 references；其余一句话事实 → L1 facts；判不了 → inbox）。**写入范围**：只写沙盒副本（源 vault 只读，`POST /sandbox/reset` 可恢复）；`apply=false` 只判定不落盘；L0 满时只返回挤掉建议、不自动挤也不写入 |
 | `dream_preview` | `ids`（list[str]，可选；省略自动检测，显式必须正好两条条目 id） | dream 归并只读预览（不落盘、不改库）：返回 `conflict`/`mode`/`conflicts`/`rewrites`/`affected_files`/`files(diff)`/`warnings`/`fingerprint`，`applied` 恒为 `false`，与 `POST /dream/preview` 一致 |
 | `dream_apply` | `expected`（str，可选，但**应当传**：`dream_preview` 返回的 `fingerprint`）；`ids`（list[str]，可选；与预览时保持一致） | dream 归并应用（薄封装 `run_dream_apply`，与 `POST /dream/apply` 同锁同重检、逐字段一致）：在写锁内重跑冲突检测并比对 `expected`，指纹不符（预览后冲突消失/新增、目标文件被改）报错拒绝且**零改写**（对应 REST 的 `409`），需重新预览后再应用；指纹命中才改写目标条目（原句改写 + `verified` 更新），**只写沙盒副本**（源 vault 只读，`POST /sandbox/reset` 可恢复）。省略 `expected` 时按当前最新方案应用（兼容路径，不推荐） |
+| `ingest_url` | `url`（str，必填，`http/https` 链接） | M15 摄入建任务（薄封装 `POST /ingest`，与 REST 同口径）：网页抓取抽正文 / 音视频链接走下载+转录 → 提炼（LLM 或摘录式降级）→ 预检（相似/冲突只标注）→ 落成 `status=pending` 任务，**不写入记忆库**；任务与候选存 `.sandbox/ingest/`。失败返回中文错误（含 `stage`/`code`/`hint` 降级提示）。**只建任务，不提供 approve/discard**——批准留给人 |
+| `list_pending` | 无 | M15 待审任务摘要列表，与 `GET /ingest?status=pending` 同字段（`id`/`status`/`title`/`mode`/`suggested_layer`/`similar_count`/`conflict_count`/`duration_ms` 等）。只读；**不提供 approve/discard** |
 
 推荐流程（带指纹对账，避免预览后状态已变导致盲改）：
 
@@ -348,6 +398,7 @@ python -m backend.mcp_server
 风险与边界：
 
 - **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂与归并（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 工具，删改全库仍需人工走 REST。
+- **M15 摄入工具不越权**：`ingest_url` 只建待审（`pending`）任务、`list_pending` 只读摘要，二者都**不暴露 approve/discard**——是否入库必须由人在网页面板、REST `POST /ingest/{id}/approve` 或 CLI 里确认（工具描述与 server instructions 已写明）。
 - **feed 写与 dream apply 共用一把进程内写锁**（`backend/write_lock.py` 的 `WRITE_LOCK`，`threading.RLock`），REST 与 MCP 同一把，并发写串行、不会交错改写。
 - **`dream_apply` 必须带 `dream_preview` 的 `fingerprint`**：`dream_apply` 内部复用 `run_dream_apply`，与 REST `POST /dream/apply` 同锁同重检；预览后状态已变会被拒绝（REST 为 `409`）且不改写任何文件，须重新预览后再应用。省略 `expected` 仅保留兼容，不建议客户端走该路径。
 
@@ -386,7 +437,7 @@ python -m backend.mcp_server
 "env": { "MEMLAYERS_VAULT": "<你的真实 vault 绝对路径>" }
 ```
 
-> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多三件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。写工具默认关闭，开启后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
+> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多五件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。写工具默认关闭，开启后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
 
 ### Cursor 配置
 

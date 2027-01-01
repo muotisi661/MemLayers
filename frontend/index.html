@@ -541,6 +541,60 @@
   }
   .ask-stale-flag { color: var(--stale); border-color: rgba(248, 113, 113, .4); }
 
+  /* M15 摄入待审区：待审卡片（标题/要点/来源/mode 徽标/相似与冲突/阶段耗时）+ 确认/丢弃 + failed 错误卡 */
+  .review-panel { padding: 22px 24px 22px; }
+  .review-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .review-feedback { margin: 0; font-size: 12.5px; color: var(--emerald); overflow-wrap: anywhere; }
+  .review-feedback.error { color: var(--stale); }
+  .review-feedback[hidden] { display: none; }
+  .review-list { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
+  .review-card {
+    padding: 16px 18px; border-radius: 14px;
+    border: 1px solid var(--hair); background: rgba(0, 0, 0, .22);
+    display: flex; flex-direction: column; gap: 10px;
+    min-width: 0;
+  }
+  .review-card.failed { border-color: rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .05); }
+  .review-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+  .review-title { font-size: 14.5px; color: #f2f5f3; min-width: 0; overflow-wrap: anywhere; }
+  .review-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .review-mode.llm { color: var(--emerald); border-color: rgba(52, 211, 153, .45); }
+  .review-mode.extractive { color: var(--aging); border-color: rgba(245, 185, 66, .45); }
+  .review-failed-badge { color: var(--stale); border-color: rgba(248, 113, 113, .45); }
+  .review-points { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.7; color: #dfe6e2; }
+  .review-points li { overflow-wrap: anywhere; }
+  .review-points li + li { margin-top: 2px; }
+  .review-source { font-size: 12px; color: var(--muted); font-family: var(--mono); overflow-wrap: anywhere; word-break: break-all; }
+  .review-source .sep { color: var(--faint); margin: 0 6px; }
+  .review-source .nowrap { white-space: nowrap; }
+  .review-flags { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .review-flag.similar { color: var(--l1); border-color: rgba(124, 196, 248, .45); }
+  .review-flag.conflict { color: var(--aging); border-color: rgba(245, 185, 66, .45); }
+  .review-note { margin: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .review-precheck-list { margin: 0; padding-left: 18px; font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  .review-precheck-list li { overflow-wrap: anywhere; }
+  .review-precheck-list .mono { font-family: var(--mono); color: var(--text); font-size: 12px; }
+  .review-stages { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .review-stages-label { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--faint); }
+  .review-stages .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .review-error {
+    padding: 10px 12px; border-radius: 10px;
+    border: 1px solid rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .07);
+    font-size: 12.5px; color: #fecaca; overflow-wrap: anywhere;
+  }
+  .review-hint {
+    padding: 10px 12px; border-radius: 10px;
+    border: 1px solid rgba(245, 185, 66, .3); background: rgba(245, 185, 66, .06);
+    font-size: 12.5px; color: #f3d9a4; overflow-wrap: anywhere;
+  }
+  .review-card-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .review-empty {
+    margin-top: 14px; padding: 14px 16px; border-radius: 10px;
+    border: 1px dashed var(--hair); background: rgba(255, 255, 255, .02);
+    font-size: 13px; color: var(--muted);
+  }
+  .review-empty[hidden] { display: none; }
+
   /* 键盘焦点可见（按钮/输入框/滑杆） */
   button:focus-visible, textarea:focus-visible, input:focus-visible {
     outline: 2px solid var(--emerald); outline-offset: 2px;
@@ -571,12 +625,14 @@
   }
   @media (max-width: 520px) {
     .layers { grid-template-columns: 1fr; }
-    .table-panel, .detail-panel, .timeline-panel, .feed-panel, .dream-panel, .ask-panel { padding: 18px 16px; }
+    .table-panel, .detail-panel, .timeline-panel, .feed-panel, .dream-panel, .ask-panel, .review-panel { padding: 18px 16px; }
     .status { font-size: 11px; max-width: 100%; }
     .slider-row { gap: 8px; }
     .filter-bar { align-items: flex-start; }
-    .feed-actions .btn, .dream-actions .btn { flex: 1 1 auto; }
+    .feed-actions .btn, .dream-actions .btn, .review-card-actions .btn { flex: 1 1 auto; }
     .diff-line { padding: 6px 10px; font-size: 12px; }
+    .review-card { padding: 14px 14px; }
+    .review-card-head { flex-direction: column; align-items: flex-start; }
   }
 </style>
 </head>
@@ -725,6 +781,19 @@
       <p class="feed-feedback" id="feed-feedback" data-anchor="feed-feedback" hidden></p>
     </div>
     <div class="feed-result" id="feed-result" data-anchor="feed-result" hidden></div>
+  </section>
+
+  <section class="glass review-panel" id="review" data-anchor="review">
+    <div class="panel-head">
+      <h2>摄入待审</h2>
+      <span class="filter-note">GET /ingest · 先审后入：「确认入库」才经 /feed 规则落沙盒，「丢弃」只改状态；失败任务保留错误码与降级提示</span>
+    </div>
+    <div class="review-actions">
+      <button class="btn" id="review-refresh" data-anchor="review-refresh" type="button">刷新待审</button>
+      <p class="review-feedback" id="review-feedback" data-anchor="review-feedback" hidden></p>
+    </div>
+    <div class="review-list" id="review-list" data-anchor="review-list"></div>
+    <div class="review-empty" id="review-empty" data-anchor="review-empty" hidden>暂无待审任务：用 POST /ingest 或 CLI add 投喂网页/文本/音视频后，在这里确认（approve）或丢弃（discard）</div>
   </section>
 
   <section class="glass dream-panel" id="dream" data-anchor="dream">
@@ -1528,6 +1597,183 @@
       }).finally(function () { setAskBusy(false); });
     }
 
+    /* M15 摄入待审区：GET /ingest 列表 + 逐条 GET /ingest/{id} 取候选要点/预检/阶段耗时；
+       approve 走 POST /ingest/{id}/approve（后端写锁内 run_feed 落沙盒），discard 只改状态。
+       failed 任务同样展示（错误码 + 降级提示），不隐藏、不静默。 */
+    function fmtMs(ms) {
+      if (ms == null) return '—';
+      var n = Number(ms);
+      if (!isFinite(n)) return String(ms);
+      if (n < 1000) return n + 'ms';
+      return (n / 1000).toFixed(1) + 's';
+    }
+
+    function reviewSourceText(src) {
+      src = src || {};
+      if (src.type === 'url') return 'url ' + (src.final_url || src.url || '—');
+      if (src.type === 'media') {
+        if (src.url) return 'media ' + src.url;
+        return 'media 本地文件 ' + (src.media_file || '—');
+      }
+      if (src.type === 'text') return 'text 用户提供的文本';
+      return src.type || '—';
+    }
+
+    function reviewStagesHtml(stages) {
+      var list = stages || [];
+      if (!list.length) return '<span class="chip">—</span>';
+      return list.map(function (s) {
+        var status = s.status && s.status !== 'done' ? ' ' + s.status : '';
+        return '<span class="chip" title="' + esc(s.detail || '') + '">' +
+          esc(s.name || '?') + esc(status) + ' · ' + esc(fmtMs(s.duration_ms)) + '</span>';
+      }).join('');
+    }
+
+    function reviewModeChip(draft) {
+      var mode = draft.mode === 'llm' ? 'llm' : 'extractive';
+      var label = mode === 'llm' ? 'mode: llm 生成' : 'mode: extractive 摘录式';
+      if (draft.degraded && draft.degrade_reason) label += '（降级 ' + draft.degrade_reason + '）';
+      return '<span class="chip review-mode ' + mode + '">' + esc(label) + '</span>';
+    }
+
+    function reviewMetaLine(t) {
+      return '<div class="review-source">来源：' + esc(reviewSourceText(t.source || {})) +
+        '<span class="sep">·</span>摄入 <span class="nowrap">' + esc(t.created_at || '—') + '</span>' +
+        '<span class="sep">·</span>耗时 <span class="nowrap">' + esc(fmtMs(t.duration_ms)) + '</span>' +
+        '<span class="sep">·</span>' + esc(t.id || '—') + '</div>';
+    }
+
+    function reviewPendingCard(t) {
+      var draft = t.draft || {};
+      var pre = t.precheck || {};
+      var similar = pre.similar || [];
+      var conflicts = pre.conflicts || [];
+      var points = (draft.points || []).map(function (p) {
+        return '<li>' + esc(p) + '</li>';
+      }).join('');
+      var flags = '';
+      if (pre.ran) {
+        flags =
+          '<span class="chip review-flag similar">相似 ' + similar.length + '</span>' +
+          '<span class="chip review-flag conflict">冲突 ' + conflicts.length + '</span>';
+      }
+      var lists = '';
+      if (similar.length) {
+        lists += '<ul class="review-precheck-list">' + similar.map(function (s) {
+          var score = typeof s.score === 'number' ? s.score.toFixed(3) : '—';
+          return '<li>相似：<span class="mono">' + esc(s.path || '—') + '</span> · 分数 ' + esc(score) + '</li>';
+        }).join('') + '</ul>';
+      }
+      if (conflicts.length) {
+        lists += '<ul class="review-precheck-list">' + conflicts.map(function (c) {
+          return '<li>冲突：<span class="mono">' + esc(c.path || '—') + '</span> · ' + esc(c.note || '') + '</li>';
+        }).join('') + '</ul>';
+      }
+      var layer = draft.suggested_layer || '—';
+      return '<article class="review-card" data-task-id="' + esc(t.id) + '" data-status="pending">' +
+        '<div class="review-card-head">' +
+          '<div class="review-title">' + esc(t.title || '（无标题）') + '</div>' +
+          '<div class="review-meta">' + reviewModeChip(draft) +
+            '<span class="layer-badge ' + esc(layer) + '">建议 ' + esc(layer) + '</span>' +
+          '</div>' +
+        '</div>' +
+        (points ? '<ul class="review-points">' + points + '</ul>' : '<p class="review-note">无要点</p>') +
+        reviewMetaLine(t) +
+        (flags ? '<div class="review-flags">' + flags + '</div>' : '') +
+        (pre.note ? '<p class="review-note">预检：' + esc(pre.note) + '</p>' : '') +
+        lists +
+        '<div class="review-stages"><span class="review-stages-label">阶段耗时</span>' +
+          reviewStagesHtml(t.stages) + '</div>' +
+        '<div class="review-card-actions">' +
+          '<button class="btn primary review-approve" type="button" data-id="' + esc(t.id) + '" data-action="approve">确认入库</button>' +
+          '<button class="btn review-discard" type="button" data-id="' + esc(t.id) + '" data-action="discard">丢弃</button>' +
+        '</div>' +
+      '</article>';
+    }
+
+    function reviewFailedCard(t) {
+      var err = t.error || {};
+      return '<article class="review-card failed" data-task-id="' + esc(t.id) + '" data-status="failed">' +
+        '<div class="review-card-head">' +
+          '<div class="review-title">' + esc(t.title || '（无标题）') + '</div>' +
+          '<div class="review-meta"><span class="chip review-failed-badge">failed · ' +
+            esc(err.stage || '—') + ' / ' + esc(err.code || '—') + '</span></div>' +
+        '</div>' +
+        reviewMetaLine(t) +
+        '<div class="review-error">错误码 <span class="mono">' + esc(err.code || '—') + '</span>' +
+          '（阶段 ' + esc(err.stage || '—') + '）：' + esc(err.message || '—') + '</div>' +
+        (err.hint ? '<div class="review-hint">降级提示：' + esc(err.hint) + '</div>' : '') +
+        '<div class="review-stages"><span class="review-stages-label">阶段耗时</span>' +
+          reviewStagesHtml(t.stages) + '</div>' +
+      '</article>';
+    }
+
+    function renderReview(cards) {
+      var box = $('#review-list');
+      if (!box) return;
+      box.innerHTML = cards.map(function (t) {
+        return t.status === 'failed' ? reviewFailedCard(t) : reviewPendingCard(t);
+      }).join('');
+      var empty = $('#review-empty');
+      if (empty) empty.hidden = cards.length > 0;
+    }
+
+    function loadReview() {
+      return getJSON('/ingest').then(function (data) {
+        var items = (data.items || []).filter(function (t) {
+          return t.status === 'pending' || t.status === 'failed';
+        });
+        if (!items.length) {
+          renderReview([]);
+          return null;
+        }
+        return Promise.all(items.map(function (t) {
+          return getJSON('/ingest/' + encodeURIComponent(t.id)).catch(function () { return null; });
+        })).then(function (details) {
+          renderReview(details.filter(function (d) { return !!d; }));
+        });
+      }).catch(function (err) {
+        setReviewFeedback('待审列表加载失败：' + err.message, true);
+      });
+    }
+
+    function setReviewFeedback(text, isError) {
+      var el = $('#review-feedback');
+      if (!el) return;
+      el.hidden = !text;
+      el.textContent = text || '';
+      el.classList.toggle('error', !!isError);
+    }
+
+    function setReviewBusy(busy) {
+      var refresh = $('#review-refresh');
+      if (refresh) refresh.disabled = busy;
+      document.querySelectorAll('#review-list button').forEach(function (b) { b.disabled = busy; });
+    }
+
+    function doReviewAction(id, action) {
+      if (!id) return;
+      setReviewFeedback('');
+      setReviewBusy(true);
+      var req;
+      if (action === 'approve') {
+        req = postJSON('/ingest/' + encodeURIComponent(id) + '/approve');
+      } else {
+        req = postJSON('/ingest/' + encodeURIComponent(id) + '/discard');
+      }
+      return req.then(function (d) {
+        if (action === 'approve') {
+          var path = (d.approval && d.approval.written_path) || '—';
+          setReviewFeedback('已确认入库：' + path + '（仅沙盒副本），' + id + ' 已从待审移除', false);
+          return Promise.all([loadReview(), refreshData()]);
+        }
+        setReviewFeedback('已丢弃：' + id + '（状态 discarded，未写入记忆库）', false);
+        return loadReview();
+      }).catch(function (err) {
+        setReviewFeedback((action === 'approve' ? '确认入库失败：' : '丢弃失败：') + err.message, true);
+      }).finally(function () { setReviewBusy(false); });
+    }
+
     /* 指针跟随高光：更新 --mx / --my */
     document.addEventListener('pointermove', function (e) {
       var el = e.target && e.target.closest ? e.target.closest('.glass') : null;
@@ -1593,6 +1839,23 @@
       var sandboxBtn = $('#sandbox-reset');
       if (sandboxBtn) sandboxBtn.addEventListener('click', doSandboxReset);
 
+      /* 待审区：刷新 + 事件委托（确认入库 / 丢弃） */
+      var reviewRefresh = $('#review-refresh');
+      if (reviewRefresh) {
+        reviewRefresh.addEventListener('click', function () {
+          setReviewFeedback('');
+          loadReview();
+        });
+      }
+      var reviewList = $('#review-list');
+      if (reviewList) {
+        reviewList.addEventListener('click', function (e) {
+          var btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
+          if (!btn) return;
+          doReviewAction(btn.dataset.id, btn.dataset.action);
+        });
+      }
+
       /* dream 区：预览归并 / 应用到沙盒 */
       var dreamPreviewBtn = $('#dream-preview');
       if (dreamPreviewBtn) dreamPreviewBtn.addEventListener('click', doDreamPreview);
@@ -1636,7 +1899,7 @@
     function init() {
       updateTimelineLabel();
       bindEvents();
-      Promise.all([loadLayers(), loadMemories(), loadFreshness(todayIso())]).catch(function (err) {
+      Promise.all([loadLayers(), loadMemories(), loadFreshness(todayIso()), loadReview()]).catch(function (err) {
         setStatus('数据加载失败：' + err.message, true);
       });
     }

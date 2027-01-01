@@ -2,6 +2,19 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — M15 摄入待审（前端待审区 + CLI + MCP ingest 工具，2027-01-01）
+
+给 M13/M14 的摄入后端补上三个审核入口：网页面板、CLI、MCP（仅写开关开时注册），三处口径与现有 `/ingest*` API 完全一致——建任务只进 `pending`，人工 `approve` 才落沙盒，**批准权始终留给人**。不发版（攒版等维护者拍板版本号，版本号仍 `0.3.0`），不改摄入后端语义。
+
+### 新增
+
+- **前端待审区**（`frontend/index.html`）：页面「投喂判定」下方新增「摄入待审」玻璃面板，沿用液态玻璃 token 与现有 `authFetch`/401 令牌弹窗。`GET /ingest` 取列表 + 逐条 `GET /ingest/{id}` 取详情，待审卡片展示标题、候选要点、来源、mode 徽标（`llm`/`extractive` + `degrade_reason`）、建议层级、相似与冲突标注（`precheck.similar` 路径+分数、`conflicts` 说明）、阶段耗时（`stages[]`）；「确认入库」调 `POST /ingest/{id}/approve` 并在成功后刷新四层板/条目表/保鲜计数，「丢弃」调 `POST /ingest/{id}/discard`。空态明确提示；`failed` 任务不隐藏，红色卡片展示错误码、失败阶段、原因与降级提示（`error.code/stage/message/hint`）及已耗阶段。390px 单列不溢出（卡片头部纵向排布、按钮平分、长 URL/路径 `overflow-wrap: anywhere`）。
+- **CLI**（`backend/ingest_cli.py`，`python -m backend.ingest_cli`）：直连后端逻辑、不经 HTTP——`add <url|text> [--title]` 复用 `app.post_ingest`（`http(s)://` 开头按 url，其余按 text）、`list [--status pending|approved|discarded|failed|all]`（默认 pending）、`show <id>`（要点/来源/预检相似冲突明细/阶段耗时/failed 错误码+降级提示/审批与丢弃回执）、`approve <id>` 复用 `app.approve_ingest`、`discard <id>` 复用新抽出的 `app.discard_ingest`（REST 路由同函数，语义不变）。中文简洁输出，退出码 0 成功 / 1 失败；错误文案与 REST 同口径（404/400/409、抓取失败带错误码与降级建议）。
+- **MCP ingest 工具**（`backend/mcp_server.py`）：仅 `MEMLAYERS_MCP_WRITE=1` 时注册两件——`ingest_url(url)` 薄封装 `POST /ingest` 只建 `pending` 待审任务（不写记忆库），`list_pending()` 薄封装 `GET /ingest?status=pending`。**不暴露 approve/discard**：工具描述与 server instructions 写明「批准留给人（网页面板 / REST / CLI）」；开关关仍五件只读、开关开为十件（只读五件 + 写工具五件，M12 三件 + M15 两件）。
+- **测试**：新增 `tests/test_m15.py` 14 例——CLI add（文本/url 识别/不落盘/源 vault 零改动）、抓取失败中文错误+退出码、list 状态过滤与空态、show 详情、approve 落沙盒与计数 +1、discard 不写库、404/400/409 错误文案、真实 `python -m backend.ingest_cli` 子进程；MCP 开关注册（关五件/开十件）、无 approve/discard 工具名、描述写明批准留给人、`ingest_url` 建 pending 与 REST 一致且不写库、抓取失败转 ToolError 带降级提示、`list_pending` 与 REST 逐字段一致；`tests/test_frontend.py` 补 3 例（待审区锚点与卡片要素、API 接线与 failed 卡片、390px 溢出防线）；`tests/test_m12_write.py` 工具数断言同步为五件/十件。全量 **263** 个 pytest 用例通过，`ruff check .` 无告警。
+- **实测**（2027-01-01，真实 uvicorn + 390px 视口浏览器）：文本摄入 2 条 pending + 音视频 404 链接 1 条 failed（`not_found` + 降级提示）在 390px 视口下渲染 3 张卡片、`scrollWidth == innerWidth == 390`、无任何元素横向溢出；点「确认入库」→ `已确认入库：memory/facts/e2e-待审一-待确认.md（仅沙盒副本）`，卡片移除、记忆总数 12→13；点「丢弃」→ 状态 `discarded`、未写入记忆库；移除失败任务后点「刷新待审」→ 空态可见；CLI 实测 `add → show（5 相似 / 2 冲突只标注）→ approve（写入 memory/facts/cli-实测条目.md）→ 再次 approve 409 退出码 1 → discard → list 空` 全链路符合口径。
+- **文档**：README 新增「M15 摄入待审：前端待审区 + CLI + MCP ingest 工具」一节（前端/CLI/工具用法与三处一致的批准口径），MCP「写工具」一节补 `ingest_url` / `list_pending` 两行与计数（八件→十件）；落地页测试数同步为 263。
+
 ## 未发布 — M14 音视频段（yt-dlp 下载 + 本地 ASR 转录 + 降级三档）
 
 给摄入流水线接上音视频素材：`POST /ingest {url}` 遇到音视频链接自动走「yt-dlp 下载 → ffmpeg 抽音频 → 本地 faster-whisper 转录（带时间戳）→ 现有提炼/预检/待审」，抓不到就明确报错并保留 failed 任务、提示手动投喂。不发版（M15 前端/CLI 与本段一起攒版，版本号仍为 `0.3.0`）。

@@ -7,10 +7,13 @@
 - get_memory：复用 app.get_memory（与 REST /memories/{id} 同字段）
 - freshness_report：复用 app.get_freshness（与 REST /freshness 同字段）
 
-写工具（M12，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1 时注册，共三件、合计八件）：
+写工具（M12 三件 + M15 两件，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1 时注册，共五件、合计十件）：
 - feed_memory：复用 app.run_feed（与 REST POST /feed 同判定、同沙盒口径，走同一把写锁）
 - dream_preview：复用 app.run_dream_preview（只读预览，不落盘）
 - dream_apply：复用 app.run_dream_apply（与 REST POST /dream/apply 同锁同重检，只写沙盒副本）
+- ingest_url：复用 app.post_ingest（与 REST POST /ingest 同口径：只建待审 pending 任务，不落盘记忆库）
+- list_pending：复用 app.get_ingest_list(status="pending")（待审任务摘要，与 REST GET /ingest?status=pending 同字段）
+M15 红线：不暴露 approve/discard——批准留给人（网页面板 / REST / CLI），工具描述写明。
 
 配置沿用现有环境变量（MEMLAYERS_VAULT / MEMLAYERS_SANDBOX_DIR /
 MEMLAYERS_INDEX_PATH / MEMLAYERS_LLM_*），不新增配置文件；默认 sample-vault。
@@ -20,6 +23,7 @@ stdio 红线：stdout 只走协议，日志全部 stderr，无启动横幅、无
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Literal
 
@@ -42,16 +46,26 @@ _READ_INSTRUCTIONS = (
 )
 
 _WRITE_INSTRUCTIONS = (
-    "写工具已启用（MEMLAYERS_MCP_WRITE=1，共三件）：feed_memory 写入只落沙盒副本（源 vault 只读，"
+    "写工具已启用（MEMLAYERS_MCP_WRITE=1，共五件）：feed_memory 写入只落沙盒副本（源 vault 只读，"
     "POST /sandbox/reset 可恢复），判定口径与 REST POST /feed 一致；dream_preview 只读预览、"
     "不改库并返回 fingerprint；dream_apply 应用归并前必须先经 dream_preview 拿到 fingerprint "
     "并以 expected 传入，预览后状态已变会被拒绝（409）且不改写任何文件，写入同样只落沙盒副本。"
+    "ingest_url 只建待审（pending）摄入任务、不写入记忆库，list_pending 查看待审摘要；"
+    "不提供 approve/discard——是否入库必须由人确认（网页面板 / REST / CLI）。"
 )
 
 
 def write_enabled() -> bool:
     """写工具开关：仅 MEMLAYERS_MCP_WRITE=1 时启用，未设或其它值一律关闭。"""
     return os.environ.get(WRITE_ENV, "").strip() == "1"
+
+
+def _http_error_text(exc: HTTPException) -> str:
+    """HTTPException.detail → 字符串（对象型 detail 如媒体失败回执原样转 JSON，不丢字段）。"""
+    detail = exc.detail
+    if isinstance(detail, str):
+        return detail
+    return json.dumps(detail, ensure_ascii=False)
 
 
 def create_server(write: bool | None = None) -> MCPServer:
@@ -189,7 +203,37 @@ def create_server(write: bool | None = None) -> MCPServer:
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
             except HTTPException as exc:
-                raise ToolError(str(exc.detail)) from exc
+                raise ToolError(_http_error_text(exc)) from exc
+
+        @srv.tool(
+            description=(
+                "按链接建 MemLayers 摄入任务（待审，写工具）：薄封装 POST /ingest，口径一致——"
+                "网页走抓取抽正文、音视频链接走下载+转录、提炼（LLM 或摘录式降级）与预检"
+                "（相似/冲突只标注不拦截）后落成 status=pending 的任务，**默认不写入记忆库**；"
+                "任务与候选存 .sandbox/ingest/，源 vault 只读。抓取/媒体失败返回明确中文错误"
+                "（含 stage/code/hint 降级提示，失败任务保留可查）。"
+                "本工具只建任务，**不提供 approve/discard**：是否入库必须由人在网页面板、"
+                "REST POST /ingest/{id}/approve 或 CLI 里确认。"
+            )
+        )
+        def ingest_url(url: str) -> dict:
+            """按链接建待审摄入任务（不落盘记忆库；批准留给人）。"""
+            try:
+                return api.post_ingest(api.IngestRequest(url=url))
+            except HTTPException as exc:
+                raise ToolError(_http_error_text(exc)) from exc
+
+        @srv.tool(
+            description=(
+                "列出 MemLayers 待审（pending）摄入任务摘要：id/status/title/source_type/source_url/"
+                "mode/suggested_layer/similar_count/conflict_count/duration_ms 等，按创建时间倒序。"
+                "字段与 REST GET /ingest?status=pending 一致。只读；"
+                "**不提供 approve/discard**——批准与丢弃必须由人操作（网页面板 / REST / CLI）。"
+            )
+        )
+        def list_pending() -> dict:
+            """看待审任务列表（只读；批准留给人）。"""
+            return api.get_ingest_list(status="pending")
 
     return srv
 
