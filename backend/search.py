@@ -19,7 +19,7 @@ import json
 from datetime import date
 from pathlib import Path
 
-from .dream import detect_conflict_pairs, pick_old_new
+from .dream import detect_conflicts, pick_old_new
 from .embedding import Embedder
 from .indexer import connect
 from .parser import Layer, MemoryEntry, freshness_of
@@ -143,7 +143,7 @@ def _vector_candidates(conn, embedder: Embedder, query: str, limit: int) -> tupl
 def _mark_conflicts(conn, items: list[dict]) -> None:
     """冲突对标注：仅当冲突双方都出现在本次结果里才标注，不删任何一条。
 
-    冲突检测 v1 复用 dream 自动口径（L0/L1 同主题单端口不同值），
+    冲突检测复用 dream 自动口径（L0/L1 同主题同类型单值不同值：端口/版本/日期/价格/主机），
     数据来源是索引里同路径的全部 chunk 拼回正文，保证与索引状态一致。
     """
     present_paths = {it["path"] for it in items}
@@ -181,11 +181,11 @@ def _mark_conflicts(conn, items: list[dict]) -> None:
             )
         )
 
-    for a, b in detect_conflict_pairs(entries):
+    for a, b, kind in detect_conflicts(entries):
         if a.id not in present_paths or b.id not in present_paths:
             continue
         old, new = pick_old_new(a, b)
-        group = f"port:{old.id}->{new.id}"
+        group = f"{kind}:{old.id}->{new.id}"
         for it in items:
             if it["path"] == old.id:
                 it["conflict_group"] = group

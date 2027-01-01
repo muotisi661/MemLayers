@@ -1,9 +1,12 @@
 """M3 段4 dream 归并：冲突检测 + 改写原句（纯规划，IO 只在读沙盒；写入由 app.py 负责）。
 
 归并口径（与 docs/M3-后端API设计.md 一致）：
-- 冲突判定 v1：两条条目里的端口值不一致即冲突；新旧按 verified 较新者为准
-  （verified 相同/缺失时，显式传入按「旧→新」顺序，自动检测按 id 排序）。
-- 改写原句不留补丁：整行替换旧端口值，并去掉行内的补丁性括号注释
+- 冲突判定：同主题两条条目的「可判定值」不一致即冲突，值类型包括端口、版本号、
+  日期、价格/金额、IP/主机名；每条只认同一类型下的单个取值（多值即跳过，宁漏勿错杀），
+  且值必须带明确上下文（关键词 / 货币符号 / v 前缀 / IP 字面量等），不把正文里裸露的
+  数字、年份、小数当值。新旧按 verified 较新者为准（verified 相同/缺失时，显式传入按
+  「旧→新」顺序，自动检测按遍历顺序）。
+- 改写原句不留补丁：整行替换旧值，并去掉行内的补丁性括号注释
   （「旧记录」「待 dream 归并修正」「已停用」等），不追加说明。
 - 改写后目标条目的 verified 更新为两者较新日期（frontmatter 同步）。
 - 只产出 before/after 文本与 unified diff；是否落盘由 /dream/apply 决定。
@@ -16,9 +19,20 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .parser import Layer, MemoryEntry, parse_vault
+
+# 可判定值类型（一对比对命中多类时取靠前类型；同类型多值不参与自动检测）
+KIND_ORDER = ("port", "version", "date", "price", "host")
+KIND_LABELS = {
+    "port": "端口",
+    "version": "版本",
+    "date": "日期",
+    "price": "价格",
+    "host": "主机",
+}
 
 # 端口值提取（按顺序匹配，返回去重后的出现顺序）
 # 注意：空隔只用 [ \t]*，绝不能跨行（否则「…端口\n2026-12」会把年份当端口）
@@ -27,6 +41,51 @@ _PORT_PATTERNS = [
     re.compile(r"(?<!\d)(\d{2,5})[ \t]*(?:号)?[ \t]*(?:端口|port)", re.I),
     re.compile(r"(?:localhost|127\.0\.0\.1):(\d{2,5})", re.I),
     re.compile(r"(?<![\d:]):(\d{4,5})\b"),
+]
+
+# 版本号：必须有「版本/version/ver」标注，或 v 前缀（v1.2.3），避免把 0.6、14B 这类数字当版本
+_VERSION_PATTERNS = [
+    re.compile(
+        r"(?:版本(?:号)?|version|ver)[ \t]*(?:为|是|改为|升级到|升到|更新到|升为|[:：])?[ \t]*"
+        r"(v?\d+(?:\.\d+){1,3})",
+        re.I,
+    ),
+    re.compile(r"(?<![\w.])(v\d+(?:\.\d+){1,3})(?![\w.])", re.I),
+]
+
+# 日期：必须有日期语义标注（日期/截止/到期/上线/发布/生效/开始/deadline）
+_DATE_TOKEN = (
+    r"(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/]\d{1,2})"
+)
+_DATE_PATTERNS = [
+    re.compile(
+        r"(?:日期|时间|截止(?:日期)?|到期(?:日期|日)?|有效期|上线(?:日期|日)?|发布(?:日期|日)?|"
+        r"生效(?:日期|日)?|开始(?:日期|日)?|deadline|due)"
+        r"[ \t]*(?:为|是|改为|定在|定于|至|到|[:：])?[ \t]*" + _DATE_TOKEN,
+        re.I,
+    ),
+]
+
+# 价格/金额：必须带货币符号或货币单位（¥199、2500 元、$29.9/月、2 万元）；
+# 只有「成本/价格+裸数字」的写法不收（宁漏，避免把「成本 3 个月」这类数字当金额）
+_PRICE_PERIOD = r"(?:[ \t]*/[ \t]*(?:月|年|次))?"
+_PRICE_AMOUNT = (
+    r"(?:[¥￥$][ \t]*\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:万|千))?"
+    r"|\d[\d,]*(?:\.\d+)?(?:[ \t]*(?:万|千))?[ \t]*(?:元|块|美元|美金|USD|CNY|RMB))"
+)
+_PRICE_PATTERNS = [
+    re.compile(r"(" + _PRICE_AMOUNT + _PRICE_PERIOD + r")", re.I),
+]
+
+# IP/主机名：IPv4 字面量直接认；域名/localhost 必须带主机语义标注（主机/host/域名/地址/IP）
+_IPV4_RE = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
+_HOST_TOKEN = r"(localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,})"
+_HOST_PATTERNS = [
+    re.compile(
+        r"(?:主机(?:名)?|hostname|host|域名|domain|服务器地址|服务地址|ip[ \t]*地址|IP)"
+        r"[ \t]*(?:为|是|改为|改到|换成|[:：])?[ \t]*" + _HOST_TOKEN,
+        re.I,
+    ),
 ]
 
 # 行内补丁性括号注释（改写原句时整段去掉，不留补丁）
@@ -40,19 +99,112 @@ _CJK_BIGRAM_RE = re.compile(r"[\u4e00-\u9fff]{2}")
 _ASCII_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
 
 
+@dataclass(frozen=True)
+class TypedValue:
+    """一个可判定值：raw 是原文片段（用于整句替换与展示），norm 是归一化比较键。"""
+
+    kind: str
+    raw: str
+    norm: str
+
+
+def _norm_version(raw: str) -> str:
+    return raw.strip().lower().lstrip("v")
+
+
+def _norm_date(raw: str) -> str:
+    nums = re.findall(r"\d+", raw)
+    year, month = int(nums[0]), int(nums[1])
+    if len(nums) >= 3:
+        return f"{year:04d}-{month:02d}-{int(nums[2]):02d}"
+    return f"{year:04d}-{month:02d}"
+
+
+def _norm_price(raw: str) -> str:
+    """金额归一：币种 + 数值（万/千换算）+ 周期；同义写法不误判为冲突。"""
+    s = raw.replace(",", "").strip()
+    currency = "USD" if re.search(r"[$＄]|美元|美金|USD", s, re.I) else "CNY"
+    period = ""
+    m = re.search(r"/[ \t]*(月|年|次)", s)
+    if m:
+        period = {"月": "M", "年": "Y", "次": "T"}[m.group(1)]
+    num = re.search(r"\d+(?:\.\d+)?", s)
+    mult = Decimal(1)
+    if "万" in s:
+        mult = Decimal(10000)
+    elif "千" in s:
+        mult = Decimal(1000)
+    try:
+        amount = Decimal(num.group(0)) * mult
+    except (AttributeError, InvalidOperation):
+        return s.lower()
+    normalized = format(amount.normalize(), "f")
+    return f"{currency}:{normalized}" + (f":{period}" if period else "")
+
+
+def _norm_host(raw: str) -> str:
+    return raw.strip().lower().rstrip(".")
+
+
+def _norm_port(raw: str) -> str:
+    return raw
+
+
+_KIND_EXTRACTORS = {
+    "port": (_PORT_PATTERNS, _norm_port),
+    "version": (_VERSION_PATTERNS, _norm_version),
+    "date": (_DATE_PATTERNS, _norm_date),
+    "price": (_PRICE_PATTERNS, _norm_price),
+    "host": (_HOST_PATTERNS, _norm_host),
+}
+
+
+def _valid_ipv4(value: str) -> bool:
+    try:
+        return all(0 <= int(part) <= 255 for part in value.split("."))
+    except ValueError:
+        return False
+
+
+def extract_values(text: str) -> dict[str, list[TypedValue]]:
+    """按类型提取文本里的可判定值（按出现顺序、同类型同 norm 去重、保留首次 raw）。"""
+    hits: dict[str, list[tuple[int, TypedValue]]] = {kind: [] for kind in KIND_ORDER}
+    for kind in KIND_ORDER:
+        patterns, norm_fn = _KIND_EXTRACTORS[kind]
+        for pattern in patterns:
+            for m in pattern.finditer(text):
+                raw = m.group(1)
+                if kind == "host" and re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", raw) and not _valid_ipv4(raw):
+                    continue
+                hits[kind].append((m.start(1), TypedValue(kind, raw, norm_fn(raw))))
+        if kind == "host":
+            # 裸 IPv4 无标注也认（字面量唯一）；带标注的已由 _HOST_PATTERNS 收过
+            for m in _IPV4_RE.finditer(text):
+                raw = m.group(1)
+                if _valid_ipv4(raw):
+                    hits[kind].append((m.start(1), TypedValue(kind, raw, _norm_host(raw))))
+
+    result: dict[str, list[TypedValue]] = {}
+    for kind in KIND_ORDER:
+        seen: set[str] = set()
+        ordered: list[TypedValue] = []
+        for _, value in sorted(hits[kind], key=lambda item: item[0]):
+            if value.norm in seen:
+                continue
+            seen.add(value.norm)
+            ordered.append(value)
+        result[kind] = ordered
+    return result
+
+
 def ports_of(text: str) -> list[str]:
     """按出现顺序提取文本里的端口值（去重）。"""
-    hits: list[tuple[int, str]] = []
-    for pattern in _PORT_PATTERNS:
-        for m in pattern.finditer(text):
-            hits.append((m.start(), m.group(1)))
-    seen: set[str] = set()
-    result: list[str] = []
-    for _, value in sorted(hits, key=lambda x: x[0]):
-        if value not in seen:
-            seen.add(value)
-            result.append(value)
-    return result
+    return [v.raw for v in extract_values(text)["port"]]
+
+
+def values_of_kind(text: str, kind: str) -> list[TypedValue]:
+    """取某一类型的所有可判定值（端口/版本/日期/价格/主机）。"""
+    return extract_values(text).get(kind, [])
 
 
 def _keywords(text: str) -> set[str]:
@@ -88,7 +240,7 @@ def _body_line_no(text: str, needle: str) -> int | None:
 
 
 def _rewrite_sentence(old_sentence: str, old_value: str, new_value: str) -> str:
-    """改写原句：替换端口值 + 去掉补丁性括号注释，不留补丁说明。"""
+    """改写原句：替换旧值 + 去掉补丁性括号注释，不留补丁说明。"""
     rewritten = old_sentence.replace(old_value, new_value)
     rewritten = _PATCH_NOTE_RE.sub("", rewritten)
     rewritten = re.sub(r"[ \t]{2,}", " ", rewritten)
@@ -187,45 +339,98 @@ def _pick_old_new(
     return a, b
 
 
+def _single_value(values: dict[str, list[TypedValue]], kind: str) -> TypedValue | None:
+    """同类型恰好只有一个取值才可比较（多值跳过，避免把多条事实混作一条比对）。"""
+    items = values.get(kind) or []
+    return items[0] if len(items) == 1 else None
+
+
+def _auto_conflict(
+    old_v: dict[str, list[TypedValue]], new_v: dict[str, list[TypedValue]]
+) -> tuple[str, TypedValue, TypedValue] | None:
+    """自动口径：同类型「单值对单值」且 norm 不同才算冲突；按 KIND_ORDER 取首个命中类型。"""
+    for kind in KIND_ORDER:
+        a, b = _single_value(old_v, kind), _single_value(new_v, kind)
+        if a is not None and b is not None and a.norm != b.norm:
+            return kind, a, b
+    return None
+
+
+def _explicit_conflict(
+    old: MemoryEntry, new: MemoryEntry
+) -> tuple[str, TypedValue, TypedValue] | None:
+    """显式口径：对每个类型比较双方取值集合，首个集合不一致的类型即冲突（各取首个值）。"""
+    old_v, new_v = extract_values(old.content), extract_values(new.content)
+    for kind in KIND_ORDER:
+        a_list, b_list = old_v.get(kind) or [], new_v.get(kind) or []
+        if not a_list or not b_list:
+            continue
+        if {v.norm for v in a_list} == {v.norm for v in b_list}:
+            continue
+        return kind, a_list[0], b_list[0]
+    return None
+
+
+def _no_conflict_warning(old: MemoryEntry, new: MemoryEntry) -> str:
+    """没有可判定冲突时说明原因（无值 / 同类型值一致）。"""
+    old_v, new_v = extract_values(old.content), extract_values(new.content)
+    common = [k for k in KIND_ORDER if (old_v.get(k) or []) and (new_v.get(k) or [])]
+    if not common:
+        return f"条目 {old.id} 或 {new.id} 未提取到可比值（端口/版本/日期/价格/主机），跳过"
+    kind = common[0]
+    return (
+        f"条目 {old.id} 与 {new.id} 的{KIND_LABELS[kind]}值一致"
+        f"（{old_v[kind][0].raw}），无冲突"
+    )
+
+
 def _conflict_entries(
     entries: list[MemoryEntry], ids: list[str] | None
-) -> tuple[list[tuple[MemoryEntry, MemoryEntry]], list[str], str]:
-    """找出待归并的冲突对：显式 ids 或自动扫描 L0/L1 同主题端口冲突。"""
+) -> tuple[list[tuple[MemoryEntry, MemoryEntry, str | None]], list[str], str]:
+    """找出待归并的冲突对：显式 ids 或自动扫描 L0/L1 同主题可判定值冲突。
+
+    自动检测只取同类型「单值」条目两两比对（端口/版本/日期/价格/主机），
+    主题词重合 >=2 才判冲突；同一对命中多类型时按 KIND_ORDER 只记一次。
+    """
     warnings: list[str] = []
     by_id = {e.id: e for e in entries}
-    pairs: list[tuple[MemoryEntry, MemoryEntry]] = []
+    pairs: list[tuple[MemoryEntry, MemoryEntry, str | None]] = []
 
     if ids is not None:
         missing = [i for i in ids if i not in by_id]
         if missing:
             raise KeyError(missing[0])
-        pairs.append((by_id[ids[0]], by_id[ids[1]]))
+        pairs.append((by_id[ids[0]], by_id[ids[1]], None))
         return pairs, warnings, "explicit"
 
-    # 自动检测：只看 L0/L1，且单条只记一个端口值，避免无关服务的端口误报
-    candidates = []
-    for e in entries:
-        if e.layer not in (Layer.L0, Layer.L1):
-            continue
-        ports = ports_of(e.content)
-        if len(ports) == 1:
-            candidates.append((e, ports[0]))
+    # 自动检测：只看 L0/L1；每条预先提取各类值，避免 O(n²) 重复扫描文本
+    candidates = [
+        (e, extract_values(e.content))
+        for e in entries
+        if e.layer in (Layer.L0, Layer.L1)
+    ]
     for i in range(len(candidates)):
         for j in range(i + 1, len(candidates)):
-            old, new = candidates[i][0], candidates[j][0]
-            old_port, new_port = candidates[i][1], candidates[j][1]
-            if old_port == new_port:
+            old, old_v = candidates[i]
+            new, new_v = candidates[j]
+            found = _auto_conflict(old_v, new_v)
+            if found is None:
                 continue
             if _topic_overlap(old, new) < 2:
                 continue
-            pairs.append((old, new))
+            pairs.append((old, new, found[0]))
     return pairs, warnings, "auto"
 
 
-def detect_conflict_pairs(entries: list[MemoryEntry]) -> list[tuple[MemoryEntry, MemoryEntry]]:
-    """自动检测 L0/L1 同主题端口冲突对（与 /dream/preview 自动口径一致），只读不写盘。"""
+def detect_conflicts(entries: list[MemoryEntry]) -> list[tuple[MemoryEntry, MemoryEntry, str]]:
+    """自动检测 L0/L1 同主题冲突对及类型（与 /dream/preview 自动口径一致），只读不写盘。"""
     pairs, _, _ = _conflict_entries(entries, None)
-    return pairs
+    return [(a, b, kind or "port") for a, b, kind in pairs]
+
+
+def detect_conflict_pairs(entries: list[MemoryEntry]) -> list[tuple[MemoryEntry, MemoryEntry]]:
+    """自动检测 L0/L1 同主题冲突对（与 /dream/preview 自动口径一致），只读不写盘。"""
+    return [(a, b) for a, b, _ in detect_conflicts(entries)]
 
 
 def pick_old_new(a: MemoryEntry, b: MemoryEntry) -> tuple[MemoryEntry, MemoryEntry]:
@@ -244,23 +449,27 @@ def build_plan(vault: Path, ids: list[str] | None = None) -> DreamPlan:
     work_map: dict[str, str] = {}
     rewrites_by_file: dict[str, list[Rewrite]] = {}
 
-    for entry_a, entry_b in pair_list:
+    for entry_a, entry_b, auto_kind in pair_list:
         old, new = _pick_old_new(entry_a, entry_b)
-        old_ports = ports_of(old.content)
-        new_ports = ports_of(new.content)
-        if not old_ports or not new_ports:
-            plan.warnings.append(f"条目 {old.id} 或 {new.id} 未提取到端口值，跳过")
-            continue
-        if set(old_ports) == set(new_ports):
-            plan.warnings.append(f"条目 {old.id} 与 {new.id} 端口一致（{old_ports[0]}），无冲突")
+        found: tuple[str, TypedValue, TypedValue] | None
+        if auto_kind is not None:
+            old_tv = _single_value(extract_values(old.content), auto_kind)
+            new_tv = _single_value(extract_values(new.content), auto_kind)
+            found = (auto_kind, old_tv, new_tv) if old_tv and new_tv else None
+        else:
+            found = _explicit_conflict(old, new)
+        if found is None or found[1].norm == found[2].norm:
+            plan.warnings.append(_no_conflict_warning(old, new))
             continue
 
-        old_value, new_value = old_ports[0], new_ports[0]
+        kind, old_tv, new_tv = found
+        old_value, new_value = old_tv.raw, new_tv.raw
+        label = KIND_LABELS[kind]
         plan.conflicts.append(
             {
                 "old_id": old.id,
                 "new_id": new.id,
-                "kind": "port",
+                "kind": kind,
                 "old_value": old_value,
                 "new_value": new_value,
             }
@@ -293,13 +502,13 @@ def build_plan(vault: Path, ids: list[str] | None = None) -> DreamPlan:
         work_map[old.id] = text
 
         reason = (
-            f"端口冲突：{old.id} 记 {old_value}，{new.id} 记 {new_value}；"
+            f"{label}冲突：{old.id} 记 {old_value}，{new.id} 记 {new_value}；"
             f"以 verified 更新的 {new.id} 为准，改写原句为「{new_sentence.strip()}」不留补丁。"
         )
         rewrite = Rewrite(
             target_id=old.id,
             source_id=new.id,
-            kind="port",
+            kind=kind,
             old_value=old_value,
             new_value=new_value,
             line_no=line_no,
@@ -336,7 +545,7 @@ def build_plan(vault: Path, ids: list[str] | None = None) -> DreamPlan:
 def plan_fingerprint(plan: DreamPlan) -> str:
     """预览方案指纹（M12）：apply 前重检用，状态与预览不一致即拒绝应用。
 
-    覆盖冲突对、每条改写方案（原句/新句/端口/行号/verified）以及受影响文件的
+    覆盖冲突对、每条改写方案（原句/新句/值类型/旧值/新值/行号/verified）以及受影响文件的
     改写前后全文哈希：冲突消失、新增、或目标文件内容在预览后被改动都会变。
     不含 warnings 与展示用 diff（均由上述内容确定性派生）。
     """

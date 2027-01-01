@@ -14,7 +14,7 @@
   未配置、调用失败或返回不可解析时降级为摘录式候选（标题 + 首段 + 来源链接），
   mode=llm|extractive，错误详情不回显密钥；
 - 预检：候选与现有库 hybrid 检索比对，标注 similar（已有相似条目路径 + 分数）与
-  conflict（同主题不同端口值，复用 dream v1 口径），只标注不拦截；
+  conflict（同主题不同可判定值：端口/版本/日期/价格/主机，复用 dream 自动口径），只标注不拦截；
 - 任务状态：pending / approved / discarded / failed；execution 字段固定 "sync"（未来 async）。
 """
 
@@ -35,7 +35,7 @@ from pathlib import Path
 
 from . import __version__, embedding
 from .answer import chat_completion, llm_config_from_env
-from .dream import _keywords, ports_of
+from .dream import KIND_LABELS, KIND_ORDER, _keywords, extract_values
 from .indexer import index_path, rebuild_index
 from .parser import parse_vault
 from .rules import classify
@@ -681,7 +681,7 @@ def precheck_candidate(
     today: date | None = None,
     db_path: Path | None = None,
 ) -> dict:
-    """候选与库比对：标注 similar（路径+分数）与 conflict（同主题不同端口值）。"""
+    """候选与库比对：标注 similar（路径+分数）与 conflict（同主题不同可判定值）。"""
     query = " ".join(
         filter(None, [draft.get("title"), *(draft.get("points") or [])])
     ).strip()[:500]
@@ -730,34 +730,43 @@ def precheck_candidate(
     similar = sorted(by_path.values(), key=lambda s: (-s["score"], s["path"]))
 
     conflicts: list[dict] = []
-    cand_ports = list(dict.fromkeys(ports_of(draft.get("content") or "")))
-    if cand_ports:
+    cand_values = extract_values(draft.get("content") or "")
+    if any(cand_values.get(kind) for kind in KIND_ORDER):
         entries = {e.id: e for e in parse_vault(vault, today=today or date.today())}
         for sim in similar:
             entry = entries.get(sim["path"])
             if entry is None:
                 continue
-            lib_ports = list(dict.fromkeys(ports_of(entry.content)))
-            if not lib_ports:
-                continue
-            new_values = [p for p in cand_ports if p not in set(lib_ports)]
-            if not new_values:
-                continue
-            if _text_overlap(draft.get("content") or "", entry.content) < TOPIC_OVERLAP_MIN:
-                continue
-            conflicts.append(
-                {
-                    "path": entry.id,
-                    "topic": "port",
-                    "candidate_values": cand_ports,
-                    "existing_values": lib_ports,
-                    "new_values": new_values,
-                    "note": (
-                        f"同主题不同端口值：候选 {', '.join(cand_ports)} 与已有 "
-                        f"{entry.id}（{', '.join(lib_ports)}）不一致，仅标注不拦截"
-                    ),
-                }
-            )
+            lib_values = extract_values(entry.content)
+            for kind in KIND_ORDER:
+                cand_list = cand_values.get(kind) or []
+                lib_list = lib_values.get(kind) or []
+                if not cand_list or not lib_list:
+                    continue
+                lib_norms = {v.norm for v in lib_list}
+                if {v.norm for v in cand_list} == lib_norms:
+                    continue
+                new_values = [v.raw for v in cand_list if v.norm not in lib_norms]
+                if not new_values:
+                    continue
+                if _text_overlap(draft.get("content") or "", entry.content) < TOPIC_OVERLAP_MIN:
+                    continue
+                cand_raw = [v.raw for v in cand_list]
+                lib_raw = [v.raw for v in lib_list]
+                label = KIND_LABELS[kind]
+                conflicts.append(
+                    {
+                        "path": entry.id,
+                        "topic": kind,
+                        "candidate_values": cand_raw,
+                        "existing_values": lib_raw,
+                        "new_values": new_values,
+                        "note": (
+                            f"同主题不同{label}值：候选 {', '.join(cand_raw)} 与已有 "
+                            f"{entry.id}（{', '.join(lib_raw)}）不一致，仅标注不拦截"
+                        ),
+                    }
+                )
 
     result["ran"] = True
     result["similar"] = similar

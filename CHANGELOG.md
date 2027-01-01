@@ -2,6 +2,21 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布
+
+### dream 冲突检测扩展：端口之外支持版本 / 日期 / 价格 / 主机
+
+- **多类型可判定值**（`backend/dream.py`）：冲突判定从「仅端口」扩展为同主题同类型「单值对单值」且归一化后值不同——新增 `version`（版本号：`版本 v1.2.0` / `version 1.2.0` / `v` 前缀）、`date`（日期：`截止日期：2027-01-31` / `2027年2月1日`）、`price`（价格/金额：`¥199/月`、`2500 元/年`、`$2,000/年`、`2 万元`）、`host`（IP/主机名：IPv4 字面量、`主机 api.example.com`）。值必须带明确上下文（关键词标注 / 货币符号或单位 / `v` 前缀 / IP 字面量），正文裸日期、小数、容量数字不收。同义写法归一化比较（`v1.2.0` = `1.2.0`、`2027-01-31` = `2027年1月31日`、`¥199/月` = `199 元/月`）不误报；同类型多值不参与自动检测（宁漏勿错杀）；一对比对命中多类型时按 `port → version → date → price → host` 只记首个类型。
+- **口径不变**：主题词重合 ≥2 门槛、`preferred` 以 `verified` 较新者为准、`/dream/preview` 的 `fingerprint` 与 `/dream/apply` 写锁内重检均未改；`conflicts[].kind` / `rewrites[].kind` 输出值类型名，检索冲突标注 `conflict_group` 前缀同步为 `port:`/`version:`/`date:`/`price:`/`host:`。
+- **摄入预检同步**（`backend/ingest.py`）：`precheck.conflicts[].topic` 复用同一提取与归一化口径（原端口用例仍输出 `port`），只标注不拦截。
+- **测试**：新增 `tests/test_dream_values.py` 30 例——五类值提取与归一化、逐类自动检测与整句改写（不留补丁 + `verified` 更新）、显式 ids 非端口冲突、非端口冲突 `fingerprint` 随值/文件变化、误报控制（正文裸日期、小数、容量数字、主题重合不足、同类型多值、同值异写、L2/L3 不参与、同对多类型优先级、样本库仅命中端口冲突对回归）。全量 **293** 个 pytest 用例通过，`ruff check backend tests eval` 无告警。`sample-vault/` 未改动（无新增冲突样本对），`eval/eval-set.json` 与评估基线数字不变，故 `docs/eval-log.md` 不追加新基线。
+- **文档**：README「dream 归并 / 沙盒与读写口径 / 摄入预检」、`docs/M3-后端API设计.md` 冲突判定与测试节同步；落地页测试数 263 → 293。
+
+### httpx → httpx2 迁移
+
+- **依赖锁版本**：`requirements.txt` / `pyproject.toml` 的 `httpx==0.29.0` 换为 `httpx2==2.18.4`（Starlette 1.11 的 `TestClient` 与 `mcp==2.4.1` 均要求 `httpx2`）；`backend/answer.py` 与 `tests/test_ask.py` 改用 `httpx2`（MockTransport / 超时 / `HTTPStatusError` 行为不变）。
+- **验证**：`pytest -q tests/test_dream.py tests/test_ask.py -W error::starlette.exceptions.StarletteDeprecationWarning` 36 例通过，`starlette.testclient` 实际加载 `httpx2`，不再出现 `StarletteDeprecationWarning`。
+
 ## v0.4.0 — 写工具 + 内容摄入流水线（2027-01-01）
 
 本版把 MCP 写工具（M12）与第三期内容摄入流水线（M13 摄入后端 + M14 音视频 + M15 摄入待审）一起收口：写工具默认关闭、写路径共用一把进程内锁、dream apply 前重检；摄入覆盖文本/网页/音视频（yt-dlp + 本地 faster-whisper），先审后入，前端待审区 / CLI / MCP 三处入口口径一致，**批准权始终留给人**。

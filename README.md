@@ -4,7 +4,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-当前版本 **v0.4.0** · 263 项测试全绿 · MIT。
+当前版本 **v0.4.0** · 293 项测试全绿 · MIT。
 
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md)
 
@@ -89,7 +89,7 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 
 ![dream 归并：端口 11434 → 8080 的 diff 与 verified 更新说明](docs/assets/dream-diff.png)
 
-点「预览归并」后的 diff：旧句红删线、新句绿，附受影响文件与 verified 更新说明。
+点「预览归并」后的 diff：旧句红删线、新句绿，附受影响文件与 verified 更新说明；逐行改写同样适用于版本号/日期/价格/IP 与主机名冲突（`kind` 随值与类型变化）。
 
 ### 移动端
 
@@ -139,7 +139,7 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 - `POST /sandbox/reset` 一键清空沙盒并从源重新复制，reset 后沙盒即样本原件；`GET /sandbox` 看沙盒状态。
 - `POST /ingest` 摄入是 feed 的上游：建任务时同步完成抓取/提炼/预检并存 `pending`，**默认不落盘记忆库**；只有 `POST /ingest/{id}/approve` 才走 `run_feed(apply=True)` 落沙盒（持写锁），`POST /ingest/{id}/discard` 只改状态。任务与候选存 `.sandbox/ingest/`（沙盒同级目录，不进 `sample-vault`）。
 - `POST /feed` 投喂判定（规则引擎 v1）：返回判定层级 + 理由 + 目标路径建议；`apply=true` 才写入沙盒。规则顺序：易腐值 → 约束/偏好（L0 候选，满时只给挤掉建议不自动挤）→ 流程/步骤 → 长文/资料 → 一句话事实 → 判不了进 inbox。
-- `POST /dream/preview` 归并预览：输入两条冲突条目 id（`{"ids": ["kernel/KERNEL.md", "memory/facts/local-model-port.md"]}`），省略 `ids` 则自动检测样本库冲突对；返回旧句→新句改写 diff、受影响文件与 `fingerprint`，**不落盘**。改写口径是改写原句不留补丁（旧端口值整句更新，去掉「旧记录/待归并」类括号注释），并把目标条目的 `verified` 更新为两者较新日期。
+- `POST /dream/preview` 归并预览：输入两条冲突条目 id（`{"ids": ["kernel/KERNEL.md", "memory/facts/local-model-port.md"]}`），省略 `ids` 则自动检测样本库冲突对；返回旧句→新句改写 diff、受影响文件与 `fingerprint`，**不落盘**。改写口径是改写原句不留补丁（旧值整句更新，去掉「旧记录/待归并」类括号注释），并把目标条目的 `verified` 更新为两者较新日期。冲突判定覆盖同主题同类型「单值对单值」的可判定值：端口、版本号（`版本 v1.2.0` / `1.2.0`）、日期（`截止日期：2027-01-31` / `2027年2月1日`）、价格/金额（`¥199/月` / `2500 元/年`）、IP/主机名（IPv4 字面量、`主机 api.example.com`）；主题词重合 ≥2 且归一化后值不同才判冲突，同义写法（`¥199/月` = `199 元/月`）不误报，正文裸日期/小数/容量数字/同类型多值不收（宁漏勿错杀）。`conflicts[].kind` / `rewrites[].kind` 为 `port`/`version`/`date`/`price`/`host`。
 - `POST /dream/apply` 应用归并：把预览改写写入沙盒副本，返回回执（`changed_files`、改后片段 `after_snippet`）；`POST /sandbox/reset` 一键恢复样本原件。**apply 前冲突重检**：请求体可带 `expected`（预览返回的 `fingerprint`），apply 在写锁内重新跑冲突检测后比对指纹，预览后状态已变（冲突消失/新增、目标文件被改）返回 `409` 拒绝并说明当前冲突状态，不改写任何文件；须重新预览后再应用。省略 `expected` 时按当前最新方案应用（兼容旧调用）。
 
 ### dream 归并 curl 实测
@@ -268,7 +268,7 @@ curl -X POST http://127.0.0.1:8000/ingest/<task-id>/discard
 
 - 任务字段：`id`/`status`（`pending`/`approved`/`discarded`）/`execution`（当前 `sync`，预留 `async`）/`source`/`draft`/`precheck`/`approval`/`discard`；任务 JSON 存 `.sandbox/ingest/`，不进 `sample-vault/`。
 - 提炼：LLM 走现有 `MEMLAYERS_LLM_*`（OpenAI 兼容），产出候选 `title`/`points`/`source`/`suggested_layer`/`content`；未配置、调用失败或返回非法 JSON 时降级摘录式（标题 + 首段 + 来源链接），`mode` 标明 `llm` 或 `extractive`，错误详情不回显密钥。`suggested_layer` 只是建议，approve 仍按 `/feed` 规则引擎判定落点。
-- 预检：候选与现有库 hybrid 检索比对（索引自动增量刷新），`similar` 给已有相似条目路径 + 分数（阈值沿用 `low_confidence` 的 hybrid 分数阈值 0.054），`conflicts` 标同主题不同端口值候选（复用 dream v1 口径）；**只标注不拦截**，索引/模型不可用时预检降级说明原因，不阻断建任务。
+- 预检：候选与现有库 hybrid 检索比对（索引自动增量刷新），`similar` 给已有相似条目路径 + 分数（阈值沿用 `low_confidence` 的 hybrid 分数阈值 0.054），`conflicts` 标同主题不同值候选（端口/版本/日期/价格/主机，复用 dream 自动口径，`topic` 为值类型）；**只标注不拦截**，索引/模型不可用时预检降级说明原因，不阻断建任务。
 - 抓取：仅 `http/https` 网页，2MB / 2 万字符上限；失败（非法协议、HTTP 错误、网络、体积、非 HTML/音视频/二进制、抽不到正文）返回明确中文错误与降级建议——音视频指向 M14，其他给 `text` 模式降级提示，不静默。
 - 安全：`/ingest*` 纳入可选 Bearer 鉴权；approve 与 discard 持全局写锁（与 `/feed`、`/dream/apply` 同一把）；未落盘（如 L0 满）返回 `409` 且任务保持 `pending`。
 
