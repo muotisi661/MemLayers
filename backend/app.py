@@ -27,7 +27,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import __version__, embedding
+from . import __version__, embedding, ingest
 from .answer import answer_question
 from .dream import build_plan, plan_to_dict, snippet_after
 from .indexer import index_path, rebuild_index
@@ -60,6 +60,7 @@ _PROTECTED_PREFIXES = (
     "/index",
     "/search",
     "/ask",
+    "/ingest",
 )
 
 # 启动闸门提示：暴露到非 loopback 接口却未设 token
@@ -689,6 +690,123 @@ def post_ask(req: AskRequest) -> dict:
         return run_ask(req.q, k=req.k)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------- M13 段1：摄入任务（先审后入；任务与候选存沙盒目录，approve 才落盘） ----------
+
+
+class IngestRequest(BaseModel):
+    """POST /ingest 请求体：url 与 text 二选一，title 可选。"""
+
+    url: str | None = Field(default=None, description="网页链接（http/https），与 text 二选一")
+    text: str | None = Field(default=None, description="直接投喂的文本，与 url 二选一")
+    title: str | None = Field(default=None, description="可选标题，覆盖提炼出的标题")
+
+
+def _ingest_or_http(task_id: str) -> dict:
+    """按 id 读任务；不存在/非法 id 映射成 HTTP 错误（404/400）。"""
+    try:
+        return ingest.load_task(task_id)
+    except ingest.IngestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+def _ingest_save_or_http(task: dict) -> dict:
+    try:
+        ingest.save_task(task)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"任务保存失败：{exc}") from exc
+    return task
+
+
+@app.post("/ingest")
+def post_ingest(req: IngestRequest) -> dict:
+    """建摄入任务：同步完成 抓取/提炼/预检，状态 pending，默认不落盘记忆库。
+
+    url 抓取失败返回明确错误与降级提示（类型/网络/过大/无正文，不静默）；
+    提炼 LLM 走 MEMLAYERS_LLM_*，未配置或失败降级摘录式（mode=extractive）。
+    """
+    vault = get_vault_dir()
+    try:
+        return ingest.create_ingest(
+            text=req.text, url=req.url, title=req.title, vault=vault
+        )
+    except ingest.IngestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.get("/ingest")
+def get_ingest_list(
+    status: Literal["pending", "approved", "discarded"] | None = Query(
+        default=None, description="按状态筛选：pending/approved/discarded，省略返回全部"
+    ),
+) -> dict:
+    """待审列表：返回任务摘要（含模式、相似/冲突计数），按创建时间倒序。"""
+    tasks = ingest.list_tasks(status=status)
+    return {
+        "status": status,
+        "count": len(tasks),
+        "items": [ingest.task_summary(t) for t in tasks],
+    }
+
+
+@app.get("/ingest/{task_id}")
+def get_ingest_detail(task_id: str) -> dict:
+    """任务详情：候选（draft）+ 预检（precheck）+ 审批/丢弃回执。"""
+    return _ingest_or_http(task_id)
+
+
+def approve_ingest(task_id: str) -> dict:
+    """审核通过：在写锁内走 run_feed(apply=True) 落沙盒；未落盘（如 L0 满）保持 pending 返回 409。"""
+    with write_lock():
+        task = _ingest_or_http(task_id)
+        if task.get("status") != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"任务状态为 {task.get('status')}，仅 pending 可 approve",
+            )
+        draft = task.get("draft") or {}
+        feed = run_feed(draft.get("content") or "", title=draft.get("title"), apply=True)
+        if not feed.get("applied"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "未落盘（任务保持 pending，可处理后重试或 discard）",
+                    "feed": feed,
+                },
+            )
+        now = ingest.now_iso()
+        task["status"] = "approved"
+        task["updated_at"] = now
+        task["approval"] = {
+            "approved_at": now,
+            "written_path": feed.get("written_path"),
+            "feed": feed,
+        }
+        return _ingest_save_or_http(task)
+
+
+@app.post("/ingest/{task_id}/approve")
+def post_ingest_approve(task_id: str) -> dict:
+    """审核通过并落盘沙盒（复用 /feed 判定与写锁；源 vault 只读，reset 可恢复）。"""
+    return approve_ingest(task_id)
+
+
+@app.post("/ingest/{task_id}/discard")
+def post_ingest_discard(task_id: str) -> dict:
+    """丢弃待审任务：只改任务状态为 discarded，不写记忆库。"""
+    with write_lock():
+        task = _ingest_or_http(task_id)
+        if task.get("status") != "pending":
+            raise HTTPException(
+                status_code=409,
+                detail=f"任务状态为 {task.get('status')}，仅 pending 可 discard",
+            )
+        now = ingest.now_iso()
+        task["status"] = "discarded"
+        task["updated_at"] = now
+        task["discard"] = {"discarded_at": now}
+        return _ingest_save_or_http(task)
 
 
 @app.get("/health")

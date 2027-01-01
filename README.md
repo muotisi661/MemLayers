@@ -116,6 +116,8 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 | `MEMLAYERS_HOST` / `MEMLAYERS_PORT` | `127.0.0.1` / `8000` | 监听地址 |
 | `MEMLAYERS_TOKEN` | 未设（不鉴权） | 可选访问令牌；设定后 API 要求 `Authorization: Bearer <token>`，静态页与 `/health` 豁免 |
 | `MEMLAYERS_INDEX_PATH` | `.sandbox/index.sqlite` | M6 检索索引单文件 SQLite（落沙盒目录，已 `.gitignore`） |
+| `MEMLAYERS_INGEST_DIR` | `.sandbox/ingest/` | M13 摄入任务与候选 JSON 目录（沙盒同级，不进源 vault，已 `.gitignore`） |
+| `MEMLAYERS_INGEST_TIMEOUT` | `10` | M13 网页抓取超时秒数（`url` 摄入） |
 | `MEMLAYERS_LLM_BASE_URL` | 未设（摘录式降级） | M8 问答 LLM 地址（OpenAI 兼容，如 `http://127.0.0.1:8080/v1`）；与 MODEL 同时设置才启用 |
 | `MEMLAYERS_LLM_MODEL` | 未设（摘录式降级） | M8 问答 LLM 模型名 |
 | `MEMLAYERS_LLM_API_KEY` | 未设（不发鉴权头） | 可选；设置后以 `Authorization: Bearer *** 调用 LLM |
@@ -125,6 +127,7 @@ hero 记忆总量（条数/字符）与 L0–L3 四层玻璃板，L0 卡片带 K
 
 - 启动时把源 vault 复制到沙盒目录；**所有只读接口（`/layers`、`/memories`、`/memories/{id}`、`/freshness`）统一读沙盒**，写接口只写沙盒，样本源 `sample-vault/` 永不被改写。
 - `POST /sandbox/reset` 一键清空沙盒并从源重新复制，reset 后沙盒即样本原件；`GET /sandbox` 看沙盒状态。
+- `POST /ingest` 摄入是 feed 的上游：建任务时同步完成抓取/提炼/预检并存 `pending`，**默认不落盘记忆库**；只有 `POST /ingest/{id}/approve` 才走 `run_feed(apply=True)` 落沙盒（持写锁），`POST /ingest/{id}/discard` 只改状态。任务与候选存 `.sandbox/ingest/`（沙盒同级目录，不进 `sample-vault`）。
 - `POST /feed` 投喂判定（规则引擎 v1）：返回判定层级 + 理由 + 目标路径建议；`apply=true` 才写入沙盒。规则顺序：易腐值 → 约束/偏好（L0 候选，满时只给挤掉建议不自动挤）→ 流程/步骤 → 长文/资料 → 一句话事实 → 判不了进 inbox。
 - `POST /dream/preview` 归并预览：输入两条冲突条目 id（`{"ids": ["kernel/KERNEL.md", "memory/facts/local-model-port.md"]}`），省略 `ids` 则自动检测样本库冲突对；返回旧句→新句改写 diff、受影响文件与 `fingerprint`，**不落盘**。改写口径是改写原句不留补丁（旧端口值整句更新，去掉「旧记录/待归并」类括号注释），并把目标条目的 `verified` 更新为两者较新日期。
 - `POST /dream/apply` 应用归并：把预览改写写入沙盒副本，返回回执（`changed_files`、改后片段 `after_snippet`）；`POST /sandbox/reset` 一键恢复样本原件。**apply 前冲突重检**：请求体可带 `expected`（预览返回的 `fingerprint`），apply 在写锁内重新跑冲突检测后比对指纹，预览后状态已变（冲突消失/新增、目标文件被改）返回 `409` 拒绝并说明当前冲突状态，不改写任何文件；须重新预览后再应用。省略 `expected` 时按当前最新方案应用（兼容旧调用）。
@@ -156,6 +159,11 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `GET /memories?layer=L1` | 条目列表（id/title/tags/verified/freshness） |
 | `GET /memories/{id}` | 条目详情（含 content/path/warnings） |
 | `GET /freshness?at=YYYY-MM-DD` | 时间轴保鲜现算 |
+| `POST /ingest` | M13 摄入建任务（`url`/`text` 二选一，同步抓取/提炼/预检；默认不落盘） |
+| `GET /ingest?status=pending` | 待审任务列表（摘要：模式、相似/冲突计数、落盘路径） |
+| `GET /ingest/{id}` | 任务详情（候选 `draft` + 预检 `precheck` + 审批/丢弃回执） |
+| `POST /ingest/{id}/approve` | 审核通过：写锁内走 `run_feed` 落沙盒，返回回执 |
+| `POST /ingest/{id}/discard` | 丢弃待审任务（不写记忆库） |
 | `POST /feed` | 投喂判定（规则引擎 v1，可选写入沙盒） |
 | `POST /dream/preview` | 归并预览（冲突改写 diff，不落盘） |
 | `POST /dream/apply` | 应用归并到沙盒副本（返回回执） |
@@ -225,6 +233,34 @@ python -m backend.app
 | vector | 0.92 | 0.88 | 1.0 | 1.0 | 7.11 |
 
 25 道支持题 0 误拒；未全命中题号为排序问题（hybrid F12/X19、keyword F12/X13/X19、vector F12/X14/X19），不在问答层范围。
+
+## M13 摄入后端 curl 实测
+
+```bash
+# 1）文本摄入（未配 LLM 时摘录式降级 mode=extractive；默认 pending 不落盘）
+curl -X POST http://127.0.0.1:8000/ingest -H "Content-Type: application/json" \
+  -d "{\"text\": \"本地模型服务端口改为 9999，客户端需要同步更新连接地址。\"}"
+
+# 2）网页摄入（标准库抓取抽正文；非 HTML/音视频等返回明确错误与降级建议）
+curl -X POST http://127.0.0.1:8000/ingest -H "Content-Type: application/json" \
+  -d "{\"url\": \"https://example.com/article\", \"title\": \"可选标题\"}"
+
+# 3）看待审列表与任务详情（含 similar 路径+分数、conflict 候选）
+curl "http://127.0.0.1:8000/ingest?status=pending"
+curl http://127.0.0.1:8000/ingest/<task-id>
+
+# 4）审核通过落盘沙盒（或丢弃）
+curl -X POST http://127.0.0.1:8000/ingest/<task-id>/approve
+curl -X POST http://127.0.0.1:8000/ingest/<task-id>/discard
+```
+
+摄入口径：
+
+- 任务字段：`id`/`status`（`pending`/`approved`/`discarded`）/`execution`（当前 `sync`，预留 `async`）/`source`/`draft`/`precheck`/`approval`/`discard`；任务 JSON 存 `.sandbox/ingest/`，不进 `sample-vault/`。
+- 提炼：LLM 走现有 `MEMLAYERS_LLM_*`（OpenAI 兼容），产出候选 `title`/`points`/`source`/`suggested_layer`/`content`；未配置、调用失败或返回非法 JSON 时降级摘录式（标题 + 首段 + 来源链接），`mode` 标明 `llm` 或 `extractive`，错误详情不回显密钥。`suggested_layer` 只是建议，approve 仍按 `/feed` 规则引擎判定落点。
+- 预检：候选与现有库 hybrid 检索比对（索引自动增量刷新），`similar` 给已有相似条目路径 + 分数（阈值沿用 `low_confidence` 的 hybrid 分数阈值 0.054），`conflicts` 标同主题不同端口值候选（复用 dream v1 口径）；**只标注不拦截**，索引/模型不可用时预检降级说明原因，不阻断建任务。
+- 抓取：仅 `http/https` 网页，2MB / 2 万字符上限；失败（非法协议、HTTP 错误、网络、体积、非 HTML/音视频/二进制、抽不到正文）返回明确中文错误与降级建议——音视频指向 M14，其他给 `text` 模式降级提示，不静默。
+- 安全：`/ingest*` 纳入可选 Bearer 鉴权；approve 与 discard 持全局写锁（与 `/feed`、`/dream/apply` 同一把）；未落盘（如 L0 满）返回 `409` 且任务保持 `pending`。
 
 ## MCP 接入（stdio；v0.3.0 只读，写工具默认关闭）
 
@@ -347,7 +383,7 @@ python -m backend.mcp_server
 
 - **默认仅本机可用**：服务默认只监听 `127.0.0.1`，不设 token 时所有接口对回环地址开放，适合本地个人使用与演示。
 - **暴露到网络必须设 token**：把 `MEMLAYERS_HOST` 设为非 loopback 地址（如 `0.0.0.0` 或局域网 IP）前，必须设置 `MEMLAYERS_TOKEN`；否则 `python -m backend.app` 会直接打印错误并拒绝启动（退出码 2）。
-- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`、`/index/*`、`/search`、`/ask`）要求请求头 `Authorization: Bearer *** `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
+- **设了 token 之后**：所有 API 路由（`/layers`、`/memories`、`/freshness`、`/feed`、`/dream/*`、`/sandbox*`、`/index/*`、`/search`、`/ask`、`/ingest*`）要求请求头 `Authorization: Bearer *** `401`（带 `WWW-Authenticate: Bearer`）。静态页面 `/` 与 `GET /health` 保持豁免，页面可直接打开；前端从 `localStorage` 的 `memlayers_token` 读取 token 并带上请求头，首次遇到 `401` 会弹窗让填入并记住（刷新生效）。命令行调用示例：
 
   ```bash
   export MEMLAYERS_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"

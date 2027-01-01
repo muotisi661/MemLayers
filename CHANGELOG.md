@@ -2,6 +2,20 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — M13 摄入后端段1（任务模型 + 文本/网页摄入 + 提炼 + 预检 + 待审 API）
+
+为第三期内容摄入流水线补上"feed 上游"：先审后入、默认不落盘、去重冲突预检、抓取失败不静默。不发版（M12 写工具与本段一起攒版，版本号仍为 `0.3.0`）。
+
+### 新增
+
+- **摄入任务模型**（`backend/ingest.py` + `backend/app.py`）：`POST /ingest {url|text, title?}` 建任务（同步完成抓取/提炼/预检，`execution: "sync"` 预留 `async`）、`GET /ingest/{id}`、`GET /ingest?status=pending`、`POST /ingest/{id}/approve`（写锁内走现有 `run_feed(apply=True)` 落沙盒）、`POST /ingest/{id}/discard`。任务状态 `pending`/`approved`/`discarded`；任务与候选 JSON 存 `.sandbox/ingest/`（沙盒同级，`MEMLAYERS_INGEST_DIR` 可覆盖），不进 `sample-vault/` 原件；默认不自动落盘。
+- **输入两档**：`text` 直接投喂；`url` 用标准库 `urllib` + `html.parser` 抓网页抽正文（无新依赖，优先 `<article>`/`<main>`、跳过脚本/导航/页脚、按 header→meta→utf-8→gb18030 解码；2MB / 2 万字符上限）。抓取失败返回明确中文错误 + 降级建议：非法协议/非 HTML/音视频（指向 M14）/过大/抽不到正文为 `400`/`422`，HTTP/网络失败为 `502`，不静默。
+- **提炼**：LLM 复用现有 `MEMLAYERS_LLM_*` 环境变量与 `answer.chat_completion`，产出候选 `title`/`points`/`source`/`suggested_layer`/`content`（`mode=llm`）；未配置、调用失败、返回非法 JSON 时降级摘录式候选（标题 + 首段 + 来源链接，`mode=extractive`，`degrade_reason` 为 `no_llm_config`/`llm_error`/`llm_parse_error`），错误详情脱敏不回显密钥。
+- **预检**：候选与现有库 hybrid 检索比对（索引按需增量刷新），标注 `similar`（已有相似条目路径 + 分数，阈值沿用 hybrid `0.054`）与 `conflicts`（同主题不同端口值，复用 dream v1 口径），只标注不拦截；索引/模型不可用时预检降级说明原因，不阻断建任务，approve 前建议人工核对。
+- **安全**：`/ingest` 纳入可选 Bearer 鉴权前缀；approve 与 discard 持全局写锁（与 `/feed`、`/dream/apply` 同一把）；approve 未落盘（如 L0 满）返回 `409` 且任务保持 `pending`；非法/不存在任务 id 返回 `400`/`404`，非 `pending` 状态操作返回 `409`。
+- **测试**：新增 `tests/test_ingest.py` 23 例——建任务/默认不落盘与源 vault 零改动、输入校验、提炼三态（LLM/非法 JSON/调用失败脱敏）、本地合成 HTML 抽正文与五类抓取失败、`similar`+`conflict` 预检标注与无相似/模型不可用降级、approve 落盘与状态机、discard、L0 满 409 保持 pending、写锁阻塞、鉴权与路由细节；全量 **230** 个 pytest 用例通过，`ruff check` 无告警。
+- **文档**：README 新增「M13 摄入后端 curl 实测」一节与环境变量/接口一览/安全说明同步；落地页测试数更新为 230。
+
 ## 未发布 — M12 写工具（并发锁 + apply 前重检 + MCP 三件写工具默认关）
 
 为 MCP 开放写工具：写开关默认关闭、写路径共用一把进程内锁、dream apply 前重检，并开放三件写工具（`feed_memory` / `dream_preview` / `dream_apply`）。分两段落地，段2 收口 MCP `dream_apply` 与文档同步。不发版（版本号待维护者拍板，仍为 `0.3.0`），只读五件行为未变。
