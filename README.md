@@ -1,5 +1,7 @@
 # MemLayers
 
+**中文** | [English](README.en.md)
+
 **带分层记忆治理的个人 AI Agent 系统 —— 本地模型驱动、离线可跑、开源。**
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
