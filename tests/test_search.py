@@ -12,11 +12,12 @@ from fastapi.testclient import TestClient
 
 from backend import embedding
 from backend.app import app
-from backend.chunker import file_hash
+from backend.chunker import chunk_entry, file_hash
 from backend.indexer import connect, read_meta, rebuild_index
 from backend.search import (
     COVERAGE_MIN,
     FRESHNESS_FACTORS,
+    TITLE_BOOST_WEIGHT,
     LOW_CONFIDENCE_HYBRID_MIN_SCORE,
     LOW_CONFIDENCE_KEYWORD_MIN_SCORE,
     LOW_CONFIDENCE_VECTOR_MAX_DISTANCE,
@@ -27,6 +28,7 @@ from backend.search import (
     thresholds,
 )
 from backend.tokenize import tokenize
+from backend.parser import parse_entry
 
 SAMPLE_VAULT = Path(__file__).resolve().parent.parent / "sample-vault"
 TODAY = date(2026, 12, 31)
@@ -262,7 +264,11 @@ def test_search_three_modes(built_sample):
     assert top["vector_rank"] is not None and top["keyword_rank"] is not None
     expected_rrf = sum(1 / (RRF_K + rank) for rank in (top["vector_rank"], top["keyword_rank"]))
     assert top["rrf_score"] == pytest.approx(expected_rrf, abs=1e-6)
-    assert top["score"] == pytest.approx(top["rrf_score"] * top["freshness_factor"], abs=1e-5)
+    title_cov = coverage_ratio("端口", " ".join(top["title_chain"]))[0]
+    assert top["score"] == pytest.approx(
+        top["rrf_score"] * top["freshness_factor"] * (1 + TITLE_BOOST_WEIGHT * title_cov),
+        abs=1e-5,
+    )
 
 
 @pytest.mark.parametrize("mode", ["keyword", "hybrid", "vector"])
@@ -720,3 +726,34 @@ def test_new_m6_endpoints_require_token_when_set(monkeypatch):
     ok = client.get("/search", params={"q": "端口", "mode": "hybrid"}, headers=headers)
     assert ok.status_code == 200
     assert ok.json()["count"] > 0
+
+
+def test_title_chain_coverage_boosts_ranking(tmp_path: Path):
+    """同文件两节正文完全相同（本节标题行也相同），只有祖先标题链不同：命中查询
+    标题链的节应排在前面，验证标题链覆盖加权生效。"""
+    body = (
+        "# 文档\n\n"
+        "## 部署策略\n\n"
+        "### 详情\n\n"
+        "共同正文提到部署要怎么做。\n\n"
+        "## 香蕉记录\n\n"
+        "### 详情\n\n"
+        "共同正文提到部署要怎么做。\n"
+    )
+    p = tmp_path / "nested.md"
+    p.write_text(body, encoding="utf-8")
+    entry = parse_entry(p, tmp_path, today=TODAY)
+    chunks = chunk_entry(entry, file_hash(p))
+    assert [c.title_chain for c in chunks] == [
+        ["文档", "部署策略", "详情"],
+        ["文档", "香蕉记录", "详情"],
+    ]
+    # 两节正文逐字相同，直接比较检索文本（入库 FTS 口径）
+    from backend.tokenize import fts_text
+    assert fts_text(chunks[0].text) == fts_text(chunks[1].text)
+    db = tmp_path / "index.sqlite"
+    rebuild_index(tmp_path, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    res = search_index(db, "部署策略", k=2, mode="keyword", today=TODAY)
+    assert len(res["results"]) == 2
+    assert res["results"][0]["title_chain"] == ["文档", "部署策略", "详情"]
+    assert res["results"][0]["score"] > res["results"][1]["score"]

@@ -70,6 +70,11 @@ _COVERAGE_STOP_CHARS = frozenset(
 
 SNIPPET_CHARS = 200
 
+# 标题链覆盖加权（轻量字段权重，不引入重排模型）：查询内容字符在条目 title_chain
+# 里的覆盖率越高，最终分乘 (1 + 权重×覆盖率)；上限 1.5 倍。真实库子节 chunk 缺祖先
+# 标题词，问法提到父标题时会被同文件父/兄弟节抢排名，标题链命中可把引用拉回正确节。
+TITLE_BOOST_WEIGHT = 0.5
+
 # 候选池倍率：两路各取 max(k*5, 50) 条再融合，避免保鲜降权换序后 top-k 缺候选
 CANDIDATE_FACTOR = 5
 CANDIDATE_MIN = 50
@@ -104,7 +109,11 @@ def coverage_ratio(query: str, text: str) -> tuple[float, list[str]]:
 
     返回 (覆盖率, 未覆盖内容字符列表)；查询无内容 token 时覆盖率记 1.0（不触发拒答）。
     """
-    tokens = content_tokens(query)
+    return coverage_ratio_tokens(content_tokens(query), text)
+
+
+def coverage_ratio_tokens(tokens: list[str], text: str) -> tuple[float, list[str]]:
+    """同 coverage_ratio，但接受已切好的 content_tokens（热路径避免重复切查询）。"""
     chars = list(dict.fromkeys(ch for tok in tokens for ch in tok))
     if not chars:
         return 1.0, []
@@ -431,6 +440,7 @@ def search_index(
             candidate_ids,
         ).fetchall()
         rows_by_id = {int(r[0]): r for r in rows}
+        query_tokens = content_tokens(query)
 
         scored: list[tuple[float, float, int, dict]] = []
         for cid in candidate_ids:
@@ -449,12 +459,14 @@ def search_index(
                 rrf += 1.0 / (RRF_K + vector_rank[cid])
             if cid in keyword_rank:
                 rrf += 1.0 / (RRF_K + keyword_rank[cid])
-            score = rrf * factor
+            chain = json.loads(title_chain)
+            title_cov = coverage_ratio_tokens(query_tokens, " ".join(chain))[0] if chain else 0.0
+            score = rrf * factor * (1.0 + TITLE_BOOST_WEIGHT * title_cov)
             item = {
                 "chunk_id": cid,
                 "path": path,
                 "ordinal": ordinal,
-                "title_chain": json.loads(title_chain),
+                "title_chain": chain,
                 "snippet": _snippet(text),
                 "layer": layer,
                 "verified": verified_date.isoformat() if verified_date else None,

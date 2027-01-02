@@ -100,6 +100,32 @@ def _sections(body: str, fallback_title: str) -> list[_Section]:
     return sections
 
 
+def _has_body(lines: list[str]) -> bool:
+    """节内除标题行外是否存在正文内容。
+
+    只有标题行（含多级连续标题）的空节不单独成 chunk：它没有可检索正文，却会用
+    短标题文本在 BM25/向量路上抢排名并产生「只有父标题链」的引用；其标题仍留在
+    子节的 title_chain 里，不丢上下文。
+    """
+    in_fence = False
+    fence_marker = ""
+    for line in lines:
+        fence = _FENCE_RE.match(line)
+        if fence:
+            marker = fence.group(1)
+            if not in_fence:
+                in_fence, fence_marker = True, marker
+            elif marker == fence_marker:
+                in_fence = False
+            return True
+        if in_fence:
+            return True
+        stripped = line.strip()
+        if stripped and not _HEADING_RE.match(line):
+            return True
+    return False
+
+
 def _split_long(text: str, max_chars: int = CHUNK_MAX_CHARS, overlap: int = CHUNK_OVERLAP) -> list[str]:
     """超长文本按段落边界二次切；单段超长则硬切。保证每片 <= max_chars 且相邻重叠。"""
     text = text.strip()
@@ -139,7 +165,7 @@ def chunk_entry(entry: MemoryEntry, digest: str) -> list[Chunk]:
 
     for sec in sections:
         raw = "\n".join(sec.lines).strip()
-        if not raw:
+        if not raw or not _has_body(sec.lines):
             continue
         for piece in _split_long(raw):
             text = piece.strip() if not chunks else piece.rstrip()

@@ -113,3 +113,23 @@ def test_single_giant_paragraph_hard_split(tmp_path: Path):
 def test_empty_body_yields_no_chunk(tmp_path: Path):
     entry, p = _entry(tmp_path, "empty.md", "---\ntags: [x]\n---\n\n")
     assert chunk_entry(entry, file_hash(p)) == []
+
+
+def test_heading_only_section_not_emitted_as_chunk(tmp_path: Path):
+    """只有标题行、没有正文的空节不成 chunk；父标题仍保留在子节 title_chain。"""
+    text = (
+        "# 文档\n\n"
+        "## 空节\n\n"
+        "### 有内容的节\n\n"
+        "这里有正文。\n\n"
+        "## 另一个空节\n"
+    )
+    entry, p = _entry(tmp_path, "empty-headings.md", text)
+    chunks = chunk_entry(entry, file_hash(p))
+    assert [c.title_chain for c in chunks] == [["文档", "空节", "有内容的节"]]
+    assert "这里有正文" in chunks[0].text
+
+
+def test_heading_only_document_yields_no_chunk(tmp_path: Path):
+    entry, p = _entry(tmp_path, "headings-only.md", "# 标题\n\n## 子标题\n")
+    assert chunk_entry(entry, file_hash(p)) == []
