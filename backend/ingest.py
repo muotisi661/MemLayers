@@ -1,29 +1,37 @@
 """M13+M14 摄入后端核心：任务存储 + 文本/网页/音视频摄入 + 提炼 + 预检。
 
 口径（摄入是 feed 的上游，先审后入）：
-- POST /ingest 建任务时同步完成抓取/下载/转录/提炼/预检并落成 pending 任务，**默认不落盘到记忆库**；
-  只有 approve 才调用 run_feed(apply=True) 写入沙盒副本（见 app.py）；
+- 文本/网页档同步执行：POST /ingest 同步完成抓取/提炼/预检并落成 pending 任务（execution=sync），
+  **默认不落盘到记忆库**；只有 approve 才调用 run_feed(apply=True) 写入沙盒副本（见 app.py）；
+- 音视频档异步执行（execution=async）：POST /ingest 只做输入校验、建任务并立即返回
+  （status=running、current_stage 为当前阶段、worker_pid 记后台进程），下载/抽音频/转录/提炼/预检
+  全部在后台线程执行，阶段状态实时写进任务 JSON，GET /ingest/{id} 轮询 current_stage/stages/elapsed_ms；
+  结束后 running → pending（待审）或 failed，进程重启/线程丢失的 running 任务由 recover_stale_tasks()
+  与读取路径标 failed（error.code=interrupted，不假装还在跑）；
 - 任务与候选 JSON 存在沙盒同级目录（默认 .sandbox/ingest，可用 MEMLAYERS_INGEST_DIR 覆盖），
   永不写进源 vault（sample-vault 原件）；媒体文件与转录产物存 ingest_dir()/media/<task_id>/；
 - 输入三档：text 直接投喂；url 抓网页抽正文（音视频链路由 M14 media 流水线处理）；M14 新增
   media_file 投喂 inbox 目录里的本地音视频文件。抓取失败抛 IngestError，文案含明确原因与降级建议，不静默；
 - 音视频（M14）：yt-dlp 下载 → ffmpeg 抽 16k 单声道 → 本地 faster-whisper 转录（带时间戳）→
   转录文本进现有提炼/预检/待审流程；媒体链路失败落 status=failed 任务供查询（不静默丢弃），
-  不假装实时（execution 仍为 sync，stages 如实给每阶段状态与耗时）；
+  stages 如实给每阶段状态与耗时；
 - 提炼：LLM 走现有 MEMLAYERS_LLM_* 环境变量（复用 answer.llm_config_from_env / chat_completion）；
   未配置、调用失败或返回不可解析时降级为摘录式候选（标题 + 首段 + 来源链接），
   mode=llm|extractive，错误详情不回显密钥；
 - 预检：候选与现有库 hybrid 检索比对，标注 similar（已有相似条目路径 + 分数）与
   conflict（同主题不同可判定值：端口/版本/日期/价格/主机，复用 dream 自动口径），只标注不拦截；
-- 任务状态：pending / approved / discarded / failed；execution 字段固定 "sync"（未来 async）。
+- 任务状态：running（后台执行中）/ pending（待审）/ approved / discarded / failed；
+  execution 字段：文本/网页档 "sync"，音视频档 "async"。
 """
 
 from __future__ import annotations
 
+import copy
 import html as html_lib
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -122,28 +130,194 @@ def new_task_id() -> str:
     return "ing-" + uuid.uuid4().hex[:12]
 
 
+# 任务 JSON 读写互斥（进程内）：轮询读取与后台线程落盘并发时，避免 Windows 上
+# os.replace 撞上正在读取的目标文件（共享冲突）而丢写入；跨进程读取用短重试兜底。
+_TASK_IO_LOCK = threading.RLock()
+
+
 def save_task(task: dict) -> Path:
-    """写任务 JSON（UTF-8，LF，不转义中文）。"""
+    """写任务 JSON（UTF-8，LF，不转义中文）；先写临时文件再原子替换，轮询读不到半截文件。"""
     path = _task_path(task["id"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as fh:
-        json.dump(task, fh, ensure_ascii=False, indent=2)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with _TASK_IO_LOCK:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            json.dump(task, fh, ensure_ascii=False, indent=2)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.01)
     return path
 
 
-def load_task(task_id: str) -> dict:
-    """按 id 读任务；不存在或文件损坏都按 404 处理。"""
-    path = _task_path(task_id)
-    if not path.is_file():
-        raise IngestError(f"摄入任务不存在：{task_id}", 404)
+def _elapsed_ms_since(iso_ts: str | None) -> int | None:
+    """从 ISO 时间戳算到现在的毫秒数；解析失败返回 None。"""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise IngestError(f"摄入任务文件损坏：{task_id}", 404) from exc
+        start = datetime.fromisoformat(iso_ts)
+    except (TypeError, ValueError):
+        return None
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    return max(0, int(round((datetime.now(timezone.utc) - start).total_seconds() * 1000)))
+
+
+def _pid_alive(pid: int) -> bool:
+    """跨平台判断进程是否仍存活（Windows 用 OpenProcess/GetExitCodeProcess，POSIX 用 kill 0）。"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+# 进程内活跃后台线程登记表：task_id → 线程（建任务时先登记再写初始 JSON，finally 里移除）
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_THREADS: dict[str, threading.Thread] = {}
+
+
+def _worker_alive(task: dict) -> bool:
+    """running 任务的后台执行者是否还活着：本进程查线程表，跨进程查 worker_pid。"""
+    task_id = task.get("id")
+    with _ACTIVE_LOCK:
+        if task_id in _ACTIVE_THREADS:
+            return True
+    pid = task.get("worker_pid")
+    if pid == os.getpid():
+        return False  # 本进程里已没有对应线程（进程重启或线程丢失）
+    return _pid_alive(pid)
+
+
+def _maybe_recover(task: dict) -> dict:
+    """running 但后台执行者已不在（进程重启/崩溃/线程丢失）→ 标 failed，不假装还在跑。
+
+    判定线程已不在后必须重读一次磁盘：轮询可能拿到 worker 收尾前读到的陈旧 running 快照，
+    此时 worker 已写入终态（pending/failed），直接覆盖会把已完成任务误改成 failed。
+    """
+    if task.get("status") != "running" or _worker_alive(task):
+        return task
+    try:
+        fresh = _load_raw(task.get("id") or "")
+    except IngestError:
+        fresh = task
+    if fresh.get("status") != "running":
+        return fresh
+    if fresh is not task and _worker_alive(fresh):
+        return fresh
+    task = fresh
+    stage = task.get("current_stage")
+    for st in task.get("stages") or []:
+        if st.get("status") == "running":
+            st["status"] = "failed"
+            if not st.get("detail"):
+                st["detail"] = "任务中断（进程重启或后台线程丢失）"
+            stage = st.get("name") or stage
+    stage = stage or "media"
+    elapsed = _elapsed_ms_since(task.get("created_at"))
+    task["status"] = "failed"
+    task["current_stage"] = None
+    task["error"] = {
+        "stage": stage,
+        "code": "interrupted",
+        "message": "摄入任务中断：服务进程重启或后台工作线程丢失，任务未完成（不假装仍在运行）",
+        "hint": "重新投喂该链接/文件；已完成阶段的耗时保留在 stages 中",
+        "recovered": True,
+    }
+    task["updated_at"] = now_iso()
+    if task.get("duration_ms") is None:
+        task["duration_ms"] = elapsed
+    save_task(task)
+    return task
+
+
+def recover_stale_tasks() -> list[dict]:
+    """扫描全部任务，把 running 且后台执行者已不在的任务标 failed（启动时调用）；返回被恢复的任务。"""
+    recovered: list[dict] = []
+    directory = ingest_dir()
+    if not directory.is_dir():
+        return recovered
+    for path in sorted(directory.glob("ing-*.json")):
+        if not _TASK_ID_RE.match(path.stem):
+            continue
+        with _TASK_IO_LOCK:
+            try:
+                task = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+        if not isinstance(task, dict) or task.get("status") != "running":
+            continue
+        if _worker_alive(task):
+            continue
+        recovered.append(_maybe_recover(task))
+    return recovered
+
+
+def _load_raw(task_id: str) -> dict:
+    """按 id 读任务 JSON（不做恢复判定）；不存在或损坏按 404。"""
+    path = _task_path(task_id)
+    with _TASK_IO_LOCK:
+        if not path.is_file():
+            raise IngestError(f"摄入任务不存在：{task_id}", 404)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise IngestError(f"摄入任务文件损坏：{task_id}", 404) from exc
+    if not isinstance(data, dict):
+        raise IngestError(f"摄入任务文件损坏：{task_id}", 404)
+    return data
+
+
+def _decorate_live(task: dict) -> dict:
+    """running 任务实时补 elapsed_ms（已用耗时，不落盘），供轮询显示 stage + 耗时。"""
+    if task.get("status") == "running":
+        elapsed = _elapsed_ms_since(task.get("created_at"))
+        if elapsed is not None:
+            task["elapsed_ms"] = elapsed
+    return task
+
+
+def load_task(task_id: str) -> dict:
+    """按 id 读任务（含中断恢复判定与 running 实时耗时）；不存在或文件损坏按 404。"""
+    task = _maybe_recover(_load_raw(task_id))
+    return _decorate_live(task)
+
+
+def wait_for_task(task_id: str, timeout: float = 300.0, interval: float = 0.2) -> dict:
+    """阻塞轮询直到任务不再是 running（CLI --wait / 测试用）；超时返回当前任务不抛错。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        task = load_task(task_id)
+        if task.get("status") != "running" or time.monotonic() >= deadline:
+            return task
+        time.sleep(interval)
 
 
 def list_tasks(status: str | None = None) -> list[dict]:
-    """列出任务（按创建时间倒序）；status 过滤 pending/approved/discarded/failed。"""
+    """列出任务（按创建时间倒序）；status 过滤 running/pending/approved/discarded/failed。"""
     directory = ingest_dir()
     if not directory.is_dir():
         return []
@@ -151,12 +325,14 @@ def list_tasks(status: str | None = None) -> list[dict]:
     for path in directory.glob("ing-*.json"):
         if not _TASK_ID_RE.match(path.stem):
             continue
-        try:
-            task = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
+        with _TASK_IO_LOCK:
+            try:
+                task = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
         if not isinstance(task, dict):
             continue
+        task = _maybe_recover(task)
         if status and task.get("status") != status:
             continue
         tasks.append(task)
@@ -165,17 +341,21 @@ def list_tasks(status: str | None = None) -> list[dict]:
 
 
 def task_summary(task: dict) -> dict:
-    """列表用的任务摘要（不含正文大字段）。"""
+    """列表用的任务摘要（不含正文大字段）；running 任务带 current_stage 与实时 elapsed_ms。"""
     draft = task.get("draft") or {}
     pre = task.get("precheck") or {}
     src = task.get("source") or {}
     approval = task.get("approval") or {}
     error = task.get("error") or {}
     asr = ((task.get("media") or {}).get("asr") or {})
+    running = task.get("status") == "running"
+    elapsed = _elapsed_ms_since(task.get("created_at")) if running else task.get("duration_ms")
     return {
         "id": task.get("id"),
         "status": task.get("status"),
         "execution": task.get("execution"),
+        "current_stage": task.get("current_stage") if running else None,
+        "elapsed_ms": elapsed,
         "created_at": task.get("created_at"),
         "updated_at": task.get("updated_at"),
         "title": task.get("title"),
@@ -837,46 +1017,229 @@ def _timed_stage(name: str, status: str, started: float | None, detail: str | No
     return {"name": name, "status": status, "duration_ms": duration_ms, "detail": detail}
 
 
-def _failed_media_task(
+def _duration_ms(started: float | None) -> int | None:
+    if started is None:
+        return None
+    return int(round((time.monotonic() - started) * 1000))
+
+
+class _StageProgress:
+    """把阶段进度实时写进任务 JSON（running 占位 → done/failed/skipped），供 GET /ingest/{id} 轮询。"""
+
+    def __init__(self, task: dict):
+        self.task = task
+
+    def _persist(self) -> None:
+        self.task["updated_at"] = now_iso()
+        save_task(self.task)
+
+    def _running_entry(self, name: str) -> dict:
+        for st in reversed(self.task.get("stages") or []):
+            if st.get("name") == name and st.get("status") == "running":
+                return st
+        entry = {"name": name, "status": "running", "duration_ms": None, "detail": None}
+        self.task.setdefault("stages", []).append(entry)
+        return entry
+
+    def start(self, name: str, detail: str | None = None) -> None:
+        entry = self._running_entry(name)
+        if detail is not None:
+            entry["detail"] = detail
+        self.task["current_stage"] = name
+        self._persist()
+
+    def complete(
+        self, name: str, status: str, duration_ms: int | None, detail: str | None = None
+    ) -> None:
+        entry = self._running_entry(name)
+        entry["status"] = status
+        entry["duration_ms"] = duration_ms
+        entry["detail"] = detail
+        if self.task.get("current_stage") == name:
+            self.task["current_stage"] = None
+        self._persist()
+
+    def on_stage(self, event: dict) -> None:
+        """接收 media.run_media_pipeline 的阶段事件（stage_start / stage_end）。"""
+        kind = event.get("type")
+        if kind == "stage_start":
+            self.start(event["name"])
+        elif kind == "stage_end":
+            self.complete(
+                event["name"],
+                event.get("status") or "done",
+                event.get("duration_ms"),
+                event.get("detail"),
+            )
+
+
+def _mark_failed_task(
+    task: dict,
     *,
-    task_id: str,
-    created_at: str,
-    title_norm: str,
+    stage: str | None,
+    code: str,
+    message: str,
+    hint: str | None,
+    started: float,
+    append_stage: bool = False,
+) -> dict:
+    """后台任务失败留档：status=failed + error(stage/code/message/hint) + 阶段标 failed。"""
+    stage_name = stage or task.get("current_stage") or "media"
+    stages = task.setdefault("stages", [])
+    running = next((s for s in reversed(stages) if s.get("status") == "running"), None)
+    has_failed = any(s.get("status") == "failed" for s in stages)
+    if running is not None:
+        running["status"] = "failed"
+        running["detail"] = running.get("detail") or message
+    if append_stage or (not has_failed and running is None):
+        stages.append(
+            {"name": stage_name, "status": "failed", "duration_ms": None, "detail": message}
+        )
+    task["status"] = "failed"
+    task["execution"] = "async"
+    task["current_stage"] = None
+    task["error"] = {"stage": stage_name, "code": code, "message": message, "hint": hint}
+    task["updated_at"] = now_iso()
+    task["duration_ms"] = _duration_ms(started)
+    save_task(task)
+    return task
+
+
+def _run_media_task(
+    task: dict,
+    *,
     media_url: str | None,
     source_file: Path | None,
-    stages: list[dict],
-    error: dict,
-    total_started: float,
-) -> dict:
-    """媒体链路失败的留档任务：status=failed，可查错误阶段/错误码/降级提示/已耗阶段。"""
-    task = {
-        "id": task_id,
-        "status": "failed",
-        "execution": "sync",
-        "created_at": created_at,
-        "updated_at": now_iso(),
-        "title": title_norm or None,
-        "source": {
+    task_id: str,
+    started: float,
+    title_norm: str,
+    vault_dir: Path,
+    llm_config=None,
+    llm_caller=None,
+    embedder=None,
+    today: date | None = None,
+    downloader=None,
+    audio_extractor=None,
+    transcriber=None,
+    asr_params: dict | None = None,
+) -> None:
+    """后台线程主体：媒体流水线 → 空转录检查 → 提炼 → 预检 → running 转 pending / failed。"""
+    media_mod = _media_mod()
+    progress = _StageProgress(task)
+    try:
+        try:
+            media_result = media_mod.run_media_pipeline(
+                task_id=task_id,
+                ingest_root=ingest_dir(),
+                url=media_url,
+                source_file=source_file,
+                downloader=downloader,
+                audio_extractor=audio_extractor,
+                transcriber=transcriber,
+                asr_params=asr_params,
+                on_stage=progress.on_stage,
+            )
+        except media_mod.MediaError as exc:
+            # 流水线已把失败阶段写进 stages（error 字段带明确 stage/code/hint）
+            _mark_failed_task(
+                task,
+                stage=exc.stage,
+                code=exc.code,
+                message=exc.message,
+                hint=exc.hint,
+                started=started,
+            )
+            return
+
+        material = media_result["material"]
+        media_info = media_result["media"]
+        dl = media_info.get("download") or {}
+        asr = media_info.get("asr") or {}
+        if not material.strip():
+            message = "语音转写失败：未识别到任何语音文本（静音或无人声）"
+            _mark_failed_task(
+                task,
+                stage="transcribe",
+                code="empty_transcript",
+                message=message,
+                hint=media_mod.HINT_MANUAL_FEED,
+                started=started,
+                append_stage=True,
+            )
+            return
+
+        source = {
             "type": "media",
             "url": media_url,
             "media_file": Path(source_file).name if source_file else None,
-        },
-        "input": {
-            "title": title_norm or None,
-            "source_chars": 0,
-            "source_excerpt": "",
-        },
-        "media": None,
-        "stages": stages,
-        "error": error,
-        "draft": None,
-        "precheck": None,
-        "approval": None,
-        "discard": None,
-        "duration_ms": int(round((time.monotonic() - total_started) * 1000)),
-    }
-    save_task(task)
-    return task
+            "media_title": dl.get("title") or None,
+            "duration_s": dl.get("duration_s") or asr.get("audio_duration_s"),
+            "asr_model": asr.get("model"),
+            "truncated": bool(asr.get("text_truncated")),
+        }
+        fallback_title = dl.get("title") or (Path(source_file).stem if source_file else None)
+        raw_chars = asr.get("chars") or len(material)
+
+        refine_started = time.monotonic()
+        progress.start("refine")
+        draft = refine_candidate(
+            material,
+            source=source,
+            title_hint=title_norm or None,
+            fallback_title=fallback_title,
+            llm_config=llm_config,
+            llm_caller=llm_caller,
+        )
+        progress.complete("refine", "done", _duration_ms(refine_started), f"mode={draft['mode']}")
+
+        precheck_started = time.monotonic()
+        progress.start("precheck")
+        precheck = precheck_candidate(draft, vault_dir, embedder=embedder, today=today)
+        progress.complete("precheck", "done", _duration_ms(precheck_started), precheck.get("note"))
+
+        task.update(
+            {
+                "status": "pending",
+                "execution": "async",
+                "current_stage": None,
+                "updated_at": now_iso(),
+                "title": draft["title"],
+                "source": source,
+                "input": {
+                    "title": title_norm or None,
+                    "source_chars": raw_chars,
+                    "source_excerpt": material[:2000],
+                },
+                "media": media_info,
+                "error": None,
+                "duration_ms": _duration_ms(started),
+                "draft": draft,
+                "precheck": precheck,
+                "approval": None,
+                "discard": None,
+            }
+        )
+        save_task(task)
+    except Exception as exc:  # 兜底：任何未预料异常都要落 failed，不能把任务留在 running
+        if task.get("status") == "running":
+            message = f"摄入后台执行失败：{type(exc).__name__}: {str(exc)[:200]}"
+            _mark_failed_task(
+                task,
+                stage=task.get("current_stage"),
+                code="internal_error",
+                message=message,
+                hint=_HINT_MANUAL_FEED,
+                started=started,
+            )
+
+
+def _media_thread_main(task: dict, **kwargs) -> None:
+    """后台线程入口：跑完（成功或失败）始终移除线程登记，避免误判为活跃。"""
+    try:
+        _run_media_task(task, **kwargs)
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_THREADS.pop(task.get("id"), None)
 
 
 def _as_input_str(value) -> str:
@@ -901,12 +1264,9 @@ def create_ingest(
     transcriber=None,
     asr_params: dict | None = None,
 ) -> dict:
-    """建摄入任务（同步完成抓取/下载/转录/提炼/预检），状态 pending，不落盘记忆库。
-
-    media 链路（url 命中音视频站点/后缀、网页响应为音视频流、或 media_file）失败时，
-    先落一条 status=failed 的任务（带 error.stage/code/message/hint 与已执行阶段耗时）
-    再抛 MediaError（异常对象带 .task 供 API 回传 task_id），不静默丢弃。
-    """
+    """建摄入任务：文本/网页档同步完成（execution=sync，status=pending）；音视频档异步
+    （execution=async，立即返回 status=running + current_stage，后台线程跑完转 pending/failed）。
+    任何档位都默认不落盘记忆库。"""
     text_val = _as_input_str(text)
     url_val = _as_input_str(url)
     file_val = _as_input_str(media_file)
@@ -922,46 +1282,108 @@ def create_ingest(
     total_started = time.monotonic()
     stages: list[dict] = []
     media_info: dict | None = None
-    media_url: str | None = None
     source_file: Path | None = None
     material = ""
     source: dict = {}
     fallback_title: str | None = None
     raw_chars = 0
 
+    def _start_media_async(
+        media_url_val: str | None, source_file_val: Path | None, base_stages: list[dict]
+    ) -> dict:
+        """建 running 任务 → 登记后台线程 → 保存初始 JSON → 启动线程 → 返回快照（立即返回）。"""
+        first_stage = "download"
+        task = {
+            "id": task_id,
+            "status": "running",
+            "execution": "async",
+            "current_stage": first_stage,
+            "worker_pid": os.getpid(),
+            "created_at": created_at,
+            "updated_at": now_iso(),
+            "title": title_norm or None,
+            "source": {
+                "type": "media",
+                "url": media_url_val,
+                "media_file": Path(source_file_val).name if source_file_val else None,
+            },
+            "input": {"title": title_norm or None, "source_chars": 0, "source_excerpt": ""},
+            "media": None,
+            "stages": list(base_stages)
+            + [{"name": first_stage, "status": "running", "duration_ms": None, "detail": None}],
+            "error": None,
+            "duration_ms": None,
+            "draft": None,
+            "precheck": None,
+            "approval": None,
+            "discard": None,
+        }
+        vault_dir = vault if vault is not None else ensure_sandbox()
+        thread = threading.Thread(
+            target=_media_thread_main,
+            args=(task,),
+            kwargs={
+                "media_url": media_url_val,
+                "source_file": source_file_val,
+                "task_id": task_id,
+                "started": total_started,
+                "title_norm": title_norm,
+                "vault_dir": vault_dir,
+                "llm_config": llm_config,
+                "llm_caller": llm_caller,
+                "embedder": embedder,
+                "today": today,
+                "downloader": downloader,
+                "audio_extractor": audio_extractor,
+                "transcriber": transcriber,
+                "asr_params": asr_params,
+            },
+            name=f"memlayers-ingest-{task_id}",
+            daemon=True,
+        )
+        # 先登记线程再写初始 JSON：并发 GET 看到 running 时不会把刚开始的任务误判为丢失
+        with _ACTIVE_LOCK:
+            _ACTIVE_THREADS[task_id] = thread
+        save_task(task)
+        snapshot = copy.deepcopy(task)
+        try:
+            thread.start()
+        except Exception:
+            with _ACTIVE_LOCK:
+                _ACTIVE_THREADS.pop(task_id, None)
+            raise
+        return snapshot
+
     if file_val:
         source_file = resolve_media_file(file_val)
-    elif url_val:
+        return _start_media_async(None, source_file, [])
+    if url_val:
         media_mod = _media_mod()
         if media_mod.is_media_url(url_val):
-            media_url = url_val
-        else:
-            started = time.monotonic()
-            try:
-                page = fetch_url(url_val)
-            except MediaRedirect as exc:
-                # 响应是音视频流：不读正文，转媒体流水线
-                media_url = exc.url
-                stages.append(
-                    _timed_stage("fetch", "media_detected", started, exc.content_type or None)
-                )
-            else:
-                stages.append(
-                    _timed_stage(
-                        "fetch", "done", started, f"{page['content_type']}，{len(page['text'])} 字"
-                    )
-                )
-                material = page["text"]
-                source = {
-                    "type": "url",
-                    "url": url_val,
-                    "final_url": page["final_url"],
-                    "content_type": page["content_type"],
-                    "page_title": page["title"] or None,
-                    "truncated": page["truncated"],
-                }
-                fallback_title = page["title"] or None
-                raw_chars = len(material)
+            return _start_media_async(url_val, None, [])
+        started = time.monotonic()
+        try:
+            page = fetch_url(url_val)
+        except MediaRedirect as exc:
+            # 响应是音视频流：不读正文，转媒体流水线（异步执行）
+            stage = _timed_stage("fetch", "media_detected", started, exc.content_type or None)
+            return _start_media_async(exc.url, None, [stage])
+        stages.append(
+            _timed_stage(
+                "fetch", "done", started, f"{page['content_type']}，{len(page['text'])} 字"
+            )
+        )
+        material = page["text"]
+        source = {
+            "type": "url",
+            "url": url_val,
+            "final_url": page["final_url"],
+            "content_type": page["content_type"],
+            "page_title": page["title"] or None,
+            "truncated": page["truncated"],
+        }
+        fallback_title = page["title"] or None
+        raw_chars = len(material)
     else:
         material = text_val[:MAX_SOURCE_CHARS]
         raw_chars = len(text_val)
@@ -971,81 +1393,7 @@ def create_ingest(
             "truncated": raw_chars > MAX_SOURCE_CHARS,
         }
 
-    if media_url or source_file is not None:
-        media_mod = _media_mod()
-        try:
-            media_result = media_mod.run_media_pipeline(
-                task_id=task_id,
-                ingest_root=ingest_dir(),
-                url=media_url,
-                source_file=source_file,
-                downloader=downloader,
-                audio_extractor=audio_extractor,
-                transcriber=transcriber,
-                asr_params=asr_params,
-            )
-        except media_mod.MediaError as exc:
-            stages = stages + list(getattr(exc, "stages", []) or [])
-            if "download" not in {s.get("name") for s in stages} and media_url:
-                stages.insert(0, _timed_stage("download", "failed", None, exc.message))
-            failed = _failed_media_task(
-                task_id=task_id,
-                created_at=created_at,
-                title_norm=title_norm,
-                media_url=media_url,
-                source_file=source_file,
-                stages=stages,
-                error={
-                    "stage": exc.stage,
-                    "code": exc.code,
-                    "message": exc.message,
-                    "hint": exc.hint,
-                },
-                total_started=total_started,
-            )
-            exc.task = failed
-            raise
-        stages = stages + media_result["stages"]
-        media_info = media_result["media"]
-        material = media_result["material"]
-        dl = media_info.get("download") or {}
-        asr = media_info.get("asr") or {}
-        if not material.strip():
-            err = media_mod.MediaError(
-                "语音转写失败：未识别到任何语音文本（静音或无人声）",
-                stage="transcribe",
-                code="empty_transcript",
-            )
-            stages.append(_timed_stage("transcribe", "failed", None, err.message))
-            failed = _failed_media_task(
-                task_id=task_id,
-                created_at=created_at,
-                title_norm=title_norm,
-                media_url=media_url,
-                source_file=source_file,
-                stages=stages,
-                error={
-                    "stage": err.stage,
-                    "code": err.code,
-                    "message": err.message,
-                    "hint": err.hint,
-                },
-                total_started=total_started,
-            )
-            err.task = failed
-            raise err
-        source = {
-            "type": "media",
-            "url": media_url,
-            "media_file": Path(source_file).name if source_file else None,
-            "media_title": dl.get("title") or None,
-            "duration_s": dl.get("duration_s") or asr.get("audio_duration_s"),
-            "asr_model": asr.get("model"),
-            "truncated": bool(asr.get("text_truncated")),
-        }
-        fallback_title = dl.get("title") or (Path(source_file).stem if source_file else None)
-        raw_chars = asr.get("chars") or len(material)
-
+    # 文本/网页档：同步提炼 + 预检（execution=sync，行为与旧版一致）
     started = time.monotonic()
     draft = refine_candidate(
         material,
@@ -1066,7 +1414,8 @@ def create_ingest(
     task = {
         "id": task_id,
         "status": "pending",
-        "execution": "sync",  # 同步长耗时如实标注；未来 async 不改协议
+        "execution": "sync",  # 文本/网页档同步执行；音视频档 execution=async
+        "current_stage": None,
         "created_at": created_at,
         "updated_at": now,
         "title": draft["title"],

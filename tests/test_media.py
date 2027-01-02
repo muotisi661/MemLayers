@@ -3,10 +3,11 @@
 覆盖：
 - 音视频 URL 识别（媒体后缀/视频站点），以及网页响应 audio/* 时转媒体流水线；
 - 媒体全链（下载→抽音频→ASR 带时间戳→提炼→预检→待审）用注入替身跑通：
-  任务 stages 如实记录每阶段状态与耗时、execution=sync、媒体/转录产物只落沙盒 ingest 目录、
+  POST /ingest 立即返回 running（execution=async、current_stage），GET /ingest/{id} 轮询到 pending；
+  任务 stages 如实记录每阶段状态与耗时、媒体/转录产物只落沙盒 ingest 目录、
   默认不落盘记忆库、approve 才写沙盒、源 vault 零改动；
-- 降级三档：下载失败（反爬/登录态/链接失效）→ 明确错误 + 手动投喂提示（text/media_file）+
-  failed 任务可查；ASR 失败 → failed 任务 + 设备提示；缺可选依赖 → 明确安装提示；
+- 降级三档：下载失败（反爬/登录态/链接失效）→ failed 任务带明确错误 + 手动投喂提示（text/media_file）+
+  可查；ASR 失败 → failed 任务 + 设备提示；缺可选依赖 → 明确安装提示；
 - media_file 本地投喂（inbox 纯文件名、后缀校验、防路径穿越）；
 - 转录时间戳格式、素材截断、空转录失败、ASR 环境变量档位透传；
 - 真实 ffmpeg 抽音频（有 ffmpeg 时执行，合成 wav 素材由标准库生成）。
@@ -19,6 +20,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import wave
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -100,6 +102,32 @@ def _sandbox() -> Path:
 
 def _ingest_dir() -> Path:
     return _sandbox().parent / "ingest"
+
+
+def _wait_task(task_id: str, timeout: float = 5.0) -> dict:
+    """轮询 GET /ingest/{id} 直到后台任务离开 running（异步摄入契约）。"""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = client.get(f"/ingest/{task_id}").json()
+        if last.get("status") != "running":
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"任务 {task_id} 在 {timeout}s 内未完成：{last}")
+
+
+def _failed_detail(task: dict) -> dict:
+    """异步 failed 任务 → 与旧同步 HTTPException 口径对齐的错误详情（供断言复用）。"""
+    err = task.get("error") or {}
+    return {
+        "task_id": task.get("id"),
+        "status": task.get("status"),
+        "stage": err.get("stage"),
+        "code": err.get("code"),
+        "message": err.get("message"),
+        "hint": err.get("hint"),
+        "stages": task.get("stages"),
+    }
 
 
 def _inbox() -> Path:
@@ -260,11 +288,12 @@ def test_audio_content_type_response_routes_to_media_pipeline():
         media_mod.default_transcriber = fake_scr
         try:
             r = client.post("/ingest", json={"url": f"{base}/stream"})
+            assert r.status_code == 200, r.text
+            task = _wait_task(r.json()["id"])
         finally:
             media_mod.default_downloader, media_mod.extract_audio = orig_dl, orig_ex
             media_mod.default_transcriber = orig_tr
-    assert r.status_code == 200, r.text
-    task = r.json()
+    assert task["status"] == "pending" and task["execution"] == "async"
     assert task["source"]["type"] == "media"
     assert task["source"]["url"] == f"{base}/stream"
     assert calls and calls[0]["url"] == f"{base}/stream"
@@ -289,10 +318,19 @@ def test_media_url_ingest_full_chain_pending_with_stages_and_timestamps(monkeypa
     url = "https://www.douyin.com/video/7000000000000000001"
     r = client.post("/ingest", json={"url": url})
     assert r.status_code == 200, r.text
-    task = r.json()
+    accepted = r.json()
+    # 异步契约：立即返回 running + execution=async + 当前阶段，不阻塞等下载/转写
+    assert accepted["status"] == "running" and accepted["execution"] == "async"
+    assert accepted["current_stage"] == "download"
+    assert accepted["draft"] is None and accepted["precheck"] is None
+    assert accepted["stages"][-1]["name"] == "download"
+    assert accepted["stages"][-1]["status"] == "running"
+    assert accepted["id"].startswith("ing-")
+    task = _wait_task(accepted["id"])
 
-    assert task["status"] == "pending" and task["execution"] == "sync"
-    assert task["id"].startswith("ing-")
+    assert task["status"] == "pending" and task["execution"] == "async"
+    assert task["current_stage"] is None
+    assert task["id"] == accepted["id"]
     # 源与媒体块
     assert task["source"]["type"] == "media"
     assert task["source"]["url"] == url
@@ -385,7 +423,8 @@ def test_media_ingest_llm_refine_receives_transcript(monkeypatch):
 
     r = client.post("/ingest", json={"url": "https://example.com/demo.mp4"})
     assert r.status_code == 200, r.text
-    task = r.json()
+    task = _wait_task(r.json()["id"])
+    assert task["status"] == "pending", task.get("error")
     assert task["draft"]["mode"] == "llm"
     assert task["draft"]["title"] == "端口迁移"
     sent = json.dumps(calls[0], ensure_ascii=False)
@@ -411,15 +450,16 @@ def test_download_failure_keeps_failed_task_and_hints_manual_feed(monkeypatch):
 
     monkeypatch.setattr(media, "default_downloader", boom)
     r = client.post("/ingest", json={"url": "https://v.douyin.com/abc/"})
-    assert r.status_code == 422
-    detail = r.json()["detail"]
+    assert r.status_code == 200, r.text  # 异步：先返回 running 任务，失败在轮询里可见
+    assert r.json()["status"] == "running"
+    task_id = r.json()["id"]
+    # failed 任务保留可查（GET 轮询到 failed，错误详情含阶段/错误码/降级提示）
+    task = _wait_task(task_id)
+    assert task["status"] == "failed", task.get("error")
+    detail = _failed_detail(task)
     assert detail["status"] == "failed" and detail["stage"] == "download"
     assert detail["code"] == "cookies_required"
     assert "text 模式" in detail["hint"] and "media_file" in detail["hint"]
-    task_id = detail["task_id"]
-    # failed 任务保留可查
-    task = client.get(f"/ingest/{task_id}").json()
-    assert task["status"] == "failed"
     assert task["error"]["stage"] == "download" and task["error"]["code"] == "cookies_required"
     assert task["error"]["hint"] == detail["hint"] and task["error"]["message"]
     assert task["stages"] == detail["stages"]
@@ -461,15 +501,15 @@ def test_asr_failure_keeps_failed_task_with_device_hint(monkeypatch):
         _fake_transcriber(raise_exc=RuntimeError("CUDA failed: out of memory")),
     )
     r = client.post("/ingest", json={"url": "https://example.com/a.mp4"})
-    assert r.status_code == 502
-    detail = r.json()["detail"]
+    assert r.status_code == 200, r.text
+    task = _wait_task(r.json()["id"])
+    detail = _failed_detail(task)
     assert detail["status"] == "failed" and detail["stage"] == "transcribe"
     assert detail["code"] == "asr_error"
     assert "MEMLAYERS_ASR_DEVICE=cpu" in detail["hint"]
     stages = detail["stages"]
     assert [s["name"] for s in stages] == ["download", "audio_extract", "transcribe"]
     assert [s["status"] for s in stages] == ["done", "done", "failed"]
-    task = client.get(f"/ingest/{detail['task_id']}").json()
     assert task["status"] == "failed" and task["draft"] is None
     assert task["error"]["stage"] == "transcribe"
     assert client.get("/ingest", params={"status": "failed"}).json()["count"] == 1
@@ -485,18 +525,20 @@ def test_missing_optional_dependency_reports_install_hint(monkeypatch):
 
     monkeypatch.setattr(media.importlib, "import_module", fake_import)
     r = client.post("/ingest", json={"url": "https://example.com/a.mp4"})
-    assert r.status_code == 422
-    detail = r.json()["detail"]
-    assert detail["stage"] == "download" and detail["code"] == "missing_dependency"
+    assert r.status_code == 200, r.text
+    task = _wait_task(r.json()["id"])
+    detail = _failed_detail(task)
+    assert detail["stage"] == "download" and detail["code"] == "missing_dependency", task.get("error")
     assert "requirements-media.txt" in detail["hint"] and "text 模式" in detail["hint"]
-    assert client.get(f"/ingest/{detail['task_id']}").json()["status"] == "failed"
+    assert task["status"] == "failed"
 
     # 只缺 faster-whisper：下载/抽音频走替身，转录段报缺依赖
     monkeypatch.setattr(media, "default_downloader", _fake_downloader())
     monkeypatch.setattr(media, "extract_audio", _fake_extractor())
     r2 = client.post("/ingest", json={"url": "https://example.com/b.mp4"})
-    assert r2.status_code == 422
-    detail2 = r2.json()["detail"]
+    assert r2.status_code == 200, r2.text
+    task2 = _wait_task(r2.json()["id"])
+    detail2 = _failed_detail(task2)
     assert detail2["stage"] == "transcribe" and detail2["code"] == "missing_dependency"
     assert "faster-whisper" in detail2["message"]
 
@@ -506,8 +548,9 @@ def test_empty_transcript_fails_explicitly(monkeypatch):
     monkeypatch.setattr(media, "extract_audio", _fake_extractor())
     monkeypatch.setattr(media, "default_transcriber", _fake_transcriber(segments=[]))
     r = client.post("/ingest", json={"url": "https://example.com/silent.mp4"})
-    assert r.status_code == 422
-    detail = r.json()["detail"]
+    assert r.status_code == 200, r.text
+    task = _wait_task(r.json()["id"])
+    detail = _failed_detail(task)
     assert detail["status"] == "failed" and detail["code"] == "empty_transcript"
     assert client.get("/ingest", params={"status": "failed"}).json()["count"] == 1
 
@@ -527,7 +570,10 @@ def test_media_file_ingest_from_inbox_skips_download(monkeypatch):
 
     r = client.post("/ingest", json={"media_file": "合成素材.wav"})
     assert r.status_code == 200, r.text
-    task = r.json()
+    accepted = r.json()
+    assert accepted["status"] == "running" and accepted["execution"] == "async"
+    task = _wait_task(accepted["id"])
+    assert task["status"] == "pending"
     assert task["source"]["type"] == "media"
     assert task["source"]["url"] is None
     assert task["source"]["media_file"] == "合成素材.wav"

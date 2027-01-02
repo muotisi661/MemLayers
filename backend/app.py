@@ -113,10 +113,14 @@ def _is_protected_path(path: str) -> bool:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """启动时把源 vault 复制到沙盒；配置非法留给请求时报 400。"""
+    """启动时把源 vault 复制到沙盒，并把上次进程遗留的 running 摄入任务标 failed；配置非法留给请求时报 400。"""
     try:
         ensure_sandbox()
     except SandboxError:
+        pass
+    try:
+        ingest.recover_stale_tasks()
+    except OSError:
         pass
     yield
 
@@ -733,11 +737,13 @@ def _ingest_save_or_http(task: dict) -> dict:
 
 @app.post("/ingest")
 def post_ingest(req: IngestRequest) -> dict:
-    """建摄入任务：同步完成 抓取/下载/转录/提炼/预检，状态 pending，默认不落盘记忆库。
+    """建摄入任务，默认不落盘记忆库。
 
+    - 文本/网页档同步执行（execution=sync）：抓取/提炼/预检完成后返回 status=pending；
+    - 音视频档异步执行（execution=async）：只做输入校验并立即返回 status=running、
+      current_stage/worker_pid，下载/抽音频/转录/提炼/预检在后台线程跑，用 GET /ingest/{id}
+      轮询 current_stage/stages/elapsed_ms，完成变 pending（待审）或 failed（error 带 stage/code/hint）。
     url 抓取失败返回明确错误与降级提示（类型/网络/过大/无正文，不静默）；
-    音视频 url（或 media_file）走 yt-dlp 下载 → ffmpeg 抽音频 → 本地 faster-whisper 转录，
-    失败时任务保留 status=failed 可查，响应 detail 带 task_id/stage/code/hint（不静默丢弃）；
     提炼 LLM 走 MEMLAYERS_LLM_*，未配置或失败降级摘录式（mode=extractive）。
     """
     vault = get_vault_dir()
@@ -770,11 +776,12 @@ def post_ingest(req: IngestRequest) -> dict:
 
 @app.get("/ingest")
 def get_ingest_list(
-    status: Literal["pending", "approved", "discarded", "failed"] | None = Query(
-        default=None, description="按状态筛选：pending/approved/discarded/failed，省略返回全部"
+    status: Literal["running", "pending", "approved", "discarded", "failed"] | None = Query(
+        default=None,
+        description="按状态筛选：running/pending/approved/discarded/failed，省略返回全部",
     ),
 ) -> dict:
-    """待审/失败列表：返回任务摘要（含模式、相似/冲突计数、媒体耗时与错误阶段），按创建时间倒序。"""
+    """待审/失败/运行中列表：摘要含模式、相似/冲突计数、媒体耗时、错误阶段；running 带 current_stage 与 elapsed_ms。"""
     tasks = ingest.list_tasks(status=status)
     return {
         "status": status,
@@ -785,7 +792,7 @@ def get_ingest_list(
 
 @app.get("/ingest/{task_id}")
 def get_ingest_detail(task_id: str) -> dict:
-    """任务详情：候选（draft）+ 预检（precheck）+ 审批/丢弃回执。"""
+    """任务详情：轮询入口。running 任务带 current_stage/stages/elapsed_ms；完成后是候选与预检；失败带 error/降级提示。"""
     return _ingest_or_http(task_id)
 
 
@@ -793,6 +800,11 @@ def approve_ingest(task_id: str) -> dict:
     """审核通过：在写锁内走 run_feed(apply=True) 落沙盒；未落盘（如 L0 满）保持 pending 返回 409。"""
     with write_lock():
         task = _ingest_or_http(task_id)
+        if task.get("status") == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="任务仍在后台执行（status=running），请先轮询 GET /ingest/{id} 等其变为 pending 或 failed",
+            )
         if task.get("status") != "pending":
             raise HTTPException(
                 status_code=409,
@@ -829,6 +841,11 @@ def discard_ingest(task_id: str) -> dict:
     """丢弃待审任务：只改任务状态为 discarded，不写记忆库（REST 与 CLI 共用）。"""
     with write_lock():
         task = _ingest_or_http(task_id)
+        if task.get("status") == "running":
+            raise HTTPException(
+                status_code=409,
+                detail="任务仍在后台执行（status=running），请先轮询 GET /ingest/{id} 等其变为 pending 或 failed",
+            )
         if task.get("status") != "pending":
             raise HTTPException(
                 status_code=409,

@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — 优化段3：真正的异步摄入（2027-01-02）
+
+媒体摄入不再卡住 HTTP/MCP：音视频档（下载/抽音频/ASR 转写/提炼/预检）改后台线程执行，POST /ingest 立即返回任务，前端待审区轮询进度。文本/网页档保持同步（`execution=sync`），行为与旧版一致；两种档位由 `execution` 字段明确区分。
+
+- **异步执行（`backend/ingest.py`、`backend/media.py`）**：媒体档 `POST /ingest` 只做输入校验（url/media_file 三选一、media_file inbox 校验）就建 `status=running` 任务并立即返回，响应含 `execution=async`、`current_stage`（首阶段 `download`）、`worker_pid` 与初始 `stages`（running 占位）。后台线程（标准库 `threading`，无外部队列依赖）按 `media.run_media_pipeline` 的阶段事件实时更新任务 JSON：`stage_start` 写 running 占位、`stage_end` 写 `done/skipped/failed` 与 `duration_ms/detail`，`current_stage` 跟随当前阶段；随后 refine/precheck 同样逐阶段写入，完成转 `status=pending`（待审）。`save_task` 改为临时文件 + `os.replace` 原子替换并加进程内读写锁（跨进程 `PermissionError` 短重试），轮询读不到半截 JSON、Windows 上不因读写竞争丢写。
+- **状态机与轮询**：任务状态 `running → pending / failed`，`pending → approved / discarded`。`GET /ingest/{id}` 对 running 任务实时补 `elapsed_ms`（按 `created_at` 现算，不落盘）；`GET /ingest` 新增 `status=running` 过滤，摘要带 `current_stage`/`elapsed_ms`。running 任务拒绝 approve/discard（409，提示先轮询）；失败留档 `status=failed` + `error{stage,code,message,hint}` + 失败阶段（`stages[]` 中该阶段 `status=failed` 并带原因），空转录为 `empty_transcript`，后台未预料异常兜底 `internal_error` 不让任务卡在 running。
+- **重启不假装在跑**：`recover_stale_tasks()` 与应用 `lifespan` 启动扫描把 `running` 且后台执行者已不在（跨进程用 `worker_pid` + Windows `OpenProcess`/POSIX `kill 0`，本进程查活跃线程表）的任务标 `failed`，`error.code=interrupted`、`error.stage` 为最后阶段、其 running 阶段改 failed 并保留已完成阶段耗时；读取路径（`GET /ingest/{id}`、`GET /ingest`）同样惰性恢复，且先重读磁盘再判定，避免把刚写完终态的任务误标失败。
+- **前端待审区轮询**：`running` 任务渲染蓝色进度卡（当前阶段 + 已用耗时 + 阶段进度，无确认/丢弃按钮）；存在 running 时每 1.5s 重拉列表与详情，全部完成自动刷新为待审/失败卡片并在反馈行提示「后台任务完成」；无 running 即停止轮询。390px 窄屏样式不变。
+- **MCP / CLI**：`ingest_url` 媒体链接立即返回任务 id、`status=running` 与 `poll` 字段（`status_url`、`interval_ms=2000`、`hint` 说明用 `GET /ingest/{id}` 轮询、`list_pending` 不含 running），网页链接仍同步 `pending` 且不带 `poll`；CLI `add` 媒体任务默认输出 running/当前阶段与 `show` 轮询提示，新增 `--wait`/`--timeout` 等完成后再输出，`list --status running` 与 `show` 显示当前阶段与已用耗时。
+- **测试与文档**：新增 `tests/test_async_ingest.py` 8 例（立即返回 + 阶段实时更新 + 轮询到 pending、异步失败留档与 running 期间 approve/discard 409、死 pid/同进程孤儿重启标记、lifespan 启动恢复且不误伤活任务、文本/网页同步口径、MCP 媒体 poll 提示与网页同步、CLI add running 与 --wait）与前端轮询关键路径断言（running 卡片/REVIEW_POLL_MS/自动刷新）；`tests/test_media.py` 按异步契约改为轮询断言，`tests/test_ingest.py` 的媒体流分支同步更新。全量 **324** 个 pytest 用例通过，`ruff check backend tests eval` 无告警；README 中英文版（API 表、任务字段、异步口径、降级三档、前端/CLI/MCP、已知限制）与落地页测试数同步更新。
+
 ## 未发布 — 优化段1：语义画像预计算进索引（2027-01-02）
 
 把语义冲突检测的条目画像从「每次查询扫描正文现算」改为「建索引时预计算落库、查询直接读库比对」。

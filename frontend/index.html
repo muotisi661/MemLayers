@@ -555,6 +555,8 @@
     min-width: 0;
   }
   .review-card.failed { border-color: rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .05); }
+  .review-card.running { border-color: rgba(124, 196, 248, .45); background: rgba(124, 196, 248, .05); }
+  .review-running-badge { color: var(--l1); border-color: rgba(124, 196, 248, .45); }
   .review-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
   .review-title { font-size: 14.5px; color: #f2f5f3; min-width: 0; overflow-wrap: anywhere; }
   .review-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -786,7 +788,7 @@
   <section class="glass review-panel" id="review" data-anchor="review">
     <div class="panel-head">
       <h2>摄入待审</h2>
-      <span class="filter-note">GET /ingest · 先审后入：「确认入库」才经 /feed 规则落沙盒，「丢弃」只改状态；失败任务保留错误码与降级提示</span>
+      <span class="filter-note">GET /ingest · 先审后入：「确认入库」才经 /feed 规则落沙盒，「丢弃」只改状态；失败任务保留错误码与降级提示；媒体异步任务（running）自动轮询阶段与耗时</span>
     </div>
     <div class="review-actions">
       <button class="btn" id="review-refresh" data-anchor="review-refresh" type="button">刷新待审</button>
@@ -1691,6 +1693,25 @@
       '</article>';
     }
 
+    /* 异步摄入（execution=async）：running 卡片显示当前阶段 + 已用耗时 + 阶段进度，无审批按钮 */
+    function reviewRunningCard(t) {
+      var src = t.source || {};
+      var stage = t.current_stage || '—';
+      var elapsed = t.elapsed_ms != null ? t.elapsed_ms : t.duration_ms;
+      return '<article class="review-card running" data-task-id="' + esc(t.id) + '" data-status="running">' +
+        '<div class="review-card-head">' +
+          '<div class="review-title">' + esc(t.title || reviewSourceText(src)) + '</div>' +
+          '<div class="review-meta"><span class="chip review-running-badge">running · ' + esc(stage) + '</span>' +
+            '<span class="chip">已用 ' + esc(fmtMs(elapsed)) + '</span></div>' +
+        '</div>' +
+        '<p class="review-note">后台执行中（execution: async），自动轮询进度：当前阶段 ' +
+          '<span class="mono">' + esc(stage) + '</span>，完成后自动刷新为待审 / 失败卡片</p>' +
+        reviewMetaLine(t) +
+        '<div class="review-stages"><span class="review-stages-label">阶段耗时</span>' +
+          reviewStagesHtml(t.stages) + '</div>' +
+      '</article>';
+    }
+
     function reviewFailedCard(t) {
       var err = t.error || {};
       return '<article class="review-card failed" data-task-id="' + esc(t.id) + '" data-status="failed">' +
@@ -1712,25 +1733,64 @@
       var box = $('#review-list');
       if (!box) return;
       box.innerHTML = cards.map(function (t) {
-        return t.status === 'failed' ? reviewFailedCard(t) : reviewPendingCard(t);
+        if (t.status === 'failed') return reviewFailedCard(t);
+        if (t.status === 'running') return reviewRunningCard(t);
+        return reviewPendingCard(t);
       }).join('');
       var empty = $('#review-empty');
       if (empty) empty.hidden = cards.length > 0;
     }
 
+    /* 待审区轮询：存在 running 任务时每 REVIEW_POLL_MS 重拉详情（stage + 实时 elapsed_ms），
+       全部完成（pending/failed）后自动停止轮询，并把完成情况写进反馈行。 */
+    var REVIEW_POLL_MS = 1500;
+    var reviewPollTimer = null;
+    var reviewPollBusy = false;
+    var reviewLastRunning = {};
+
+    function scheduleReviewPoll() {
+      if (reviewPollTimer) clearTimeout(reviewPollTimer);
+      reviewPollTimer = setTimeout(function () {
+        reviewPollTimer = null;
+        if (reviewPollBusy) {
+          scheduleReviewPoll();
+          return;
+        }
+        reviewPollBusy = true;
+        loadReview().finally(function () { reviewPollBusy = false; });
+      }, REVIEW_POLL_MS);
+    }
+
     function loadReview() {
+      if (reviewPollTimer) {
+        clearTimeout(reviewPollTimer);
+        reviewPollTimer = null;
+      }
       return getJSON('/ingest').then(function (data) {
         var items = (data.items || []).filter(function (t) {
-          return t.status === 'pending' || t.status === 'failed';
+          return t.status === 'pending' || t.status === 'failed' || t.status === 'running';
         });
         if (!items.length) {
           renderReview([]);
+          reviewLastRunning = {};
           return null;
         }
         return Promise.all(items.map(function (t) {
           return getJSON('/ingest/' + encodeURIComponent(t.id)).catch(function () { return null; });
         })).then(function (details) {
-          renderReview(details.filter(function (d) { return !!d; }));
+          var list = details.filter(function (d) { return !!d; });
+          renderReview(list);
+          var runningNow = {};
+          var finished = [];
+          list.forEach(function (t) {
+            if (t.status === 'running') runningNow[t.id] = true;
+            else if (reviewLastRunning[t.id]) finished.push(t.id + ' → ' + t.status);
+          });
+          if (finished.length) {
+            setReviewFeedback('后台任务完成：' + finished.join('；') + '（待审列表已自动刷新）', false);
+          }
+          reviewLastRunning = runningNow;
+          if (Object.keys(runningNow).length) scheduleReviewPoll();
         });
       }).catch(function (err) {
         setReviewFeedback('待审列表加载失败：' + err.message, true);

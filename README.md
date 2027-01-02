@@ -6,7 +6,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-**v0.5.0** · 313 项测试全绿 · MIT
+**v0.5.0** · 324 项测试全绿 · MIT
 
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md) · [评估日志](docs/eval-log.md)
 
@@ -171,9 +171,9 @@ curl -X POST http://127.0.0.1:8000/ask \
 | `GET /memories?layer=L1` | 条目列表（id/title/tags/verified/freshness） |
 | `GET /memories/{id}` | 条目详情（含 content/path/warnings） |
 | `GET /freshness?at=YYYY-MM-DD` | 时间轴保鲜现算 |
-| `POST /ingest` | 摄入建任务（`url`/`text`/`media_file` 三选一；音视频 URL 走下载→抽音频→ASR 转录→提炼→预检，默认不落盘） |
-| `GET /ingest?status=pending` | 待审任务列表（`pending`/`approved`/`discarded`/`failed`） |
-| `GET /ingest/{id}` | 任务详情（候选 `draft` + 预检 `precheck` + 审批/丢弃回执） |
+| `POST /ingest` | 摄入建任务（`url`/`text`/`media_file` 三选一；文本/网页档同步返回 `pending`，音视频档后台线程异步执行立即返回 `running` + `current_stage`，默认不落盘） |
+| `GET /ingest?status=pending` | 任务列表（`running`/`pending`/`approved`/`discarded`/`failed`；`running` 带 `current_stage`/`elapsed_ms`） |
+| `GET /ingest/{id}` | 任务详情/进度轮询（`running` 看 `current_stage`/`stages`/`elapsed_ms`；完成后 `draft` + `precheck`；失败 `error` 带降级提示） |
 | `POST /ingest/{id}/approve` | 审核通过：写锁内走 `run_feed` 落沙盒，返回回执 |
 | `POST /ingest/{id}/discard` | 丢弃待审任务（不写记忆库） |
 | `POST /feed` | 投喂判定（规则引擎 v1，`apply=true` 才写入沙盒） |
@@ -249,7 +249,7 @@ python -m backend.mcp_server
 | `feed_memory` | `text`（str，必填）；`title`（str，可选）；`apply`（bool，默认 `true`） | 投喂一条记忆，薄封装 `run_feed`，与 `POST /feed` 逐字段一致。规则引擎顺序命中即停（易腐值 → L1 facts；约束/偏好祈使 → L0 候选；流程/步骤 → L1 procedures；长文 >800 字或链接+出处 → L2 references；其余一句话事实 → L1 facts；判不了 → inbox）。只写沙盒副本；`apply=false` 只判定不落盘；L0 满时只返回挤掉建议、不自动挤也不写入 |
 | `dream_preview` | `ids`（list[str]，可选；省略自动检测，显式必须正好两条条目 id） | dream 归并只读预览（不落盘、不改库）：返回 `conflict`/`mode`/`conflicts`/`rewrites`/`affected_files`/`files(diff)`/`warnings`/`fingerprint`，`applied` 恒为 `false`，与 `POST /dream/preview` 一致 |
 | `dream_apply` | `expected`（str，可选，但**应当传**：`dream_preview` 返回的 `fingerprint`）；`ids`（list[str]，可选；与预览时保持一致） | dream 归并应用（与 `POST /dream/apply` 同锁同重检、逐字段一致）：在写锁内重跑冲突检测并比对 `expected`，指纹不符（预览后冲突消失/新增、目标文件被改）报错拒绝且**零改写**（对应 REST 的 `409`），需重新预览后再应用；命中才改写目标条目（原句改写 + `verified` 更新），**只写沙盒副本**。省略 `expected` 时按当前最新方案应用（兼容路径，不推荐） |
-| `ingest_url` | `url`（str，必填，`http/https` 链接） | 摄入建任务（薄封装 `POST /ingest`）：抓取/转录 → 提炼（LLM 或摘录式降级）→ 预检（相似/冲突只标注）→ 落成 `status=pending` 任务，**不写入记忆库**；任务与候选存 `.sandbox/ingest/`。失败返回中文错误（含 `stage`/`code`/`hint`）。**只建任务，不提供 approve/discard** |
+| `ingest_url` | `url`（str，必填，`http/https` 链接） | 摄入建任务（薄封装 `POST /ingest`，**不写入记忆库**）：网页链接同步完成抓取/提炼（LLM 或摘录式降级）/预检（相似/冲突只标注）→ `status=pending`；音视频链接改为后台异步执行，**立即返回任务 id、`status=running` 与 `poll` 轮询提示**（`status_url`/`interval_ms`/`hint`），轮询 `GET /ingest/{id}` 看进度、完成变 `pending` 或 `failed`。任务与候选存 `.sandbox/ingest/`。抓取失败返回中文错误（含 `stage`/`code`/`hint`）。**只建任务，不提供 approve/discard** |
 | `list_pending` | 无 | 待审任务摘要列表，与 `GET /ingest?status=pending` 同字段（`id`/`status`/`title`/`mode`/`suggested_layer`/`similar_count`/`conflict_count`/`duration_ms` 等）。只读；**不提供 approve/discard** |
 
 推荐流程（带指纹对账，避免预览后状态已变导致盲改）：
@@ -267,7 +267,7 @@ python -m backend.mcp_server
 ### 风险与边界
 
 - **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂与归并（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 工具，删改全库仍需人工走 REST。
-- **批准权不交给 MCP**：`ingest_url` 只建待审（`pending`）任务、`list_pending` 只读摘要，二者都**不暴露 approve/discard**——是否入库必须由人在网页面板、REST `POST /ingest/{id}/approve` 或 CLI 里确认（工具描述与 server instructions 已写明）。
+- **批准权不交给 MCP**：`ingest_url` 只建任务（媒体链接异步，返回任务 id 与 `poll` 轮询提示）、`list_pending` 只读待审摘要（不含 `running`），二者都**不暴露 approve/discard**——是否入库必须由人在网页面板、REST `POST /ingest/{id}/approve` 或 CLI 里确认（工具描述与 server instructions 已写明）。
 - **写路径共用一把锁**：`feed_memory`、`dream_apply`、`ingest_url` 与 REST/CLI 共用 `backend/write_lock.py` 的进程内可重入锁 + 沙盒目录跨进程文件锁（默认 `.sandbox/.memlayers-write.lock`，Windows `msvcrt.locking` / POSIX `fcntl.flock`）。等待超过 `MEMLAYERS_LOCK_TIMEOUT`（默认 10 秒）返回明确中文错误（REST 503 / MCP ToolError / CLI 退出码 1），不死等。
 
 ### 真客户端验收（Antigravity，2027-01-01）
@@ -357,7 +357,8 @@ curl -X POST http://127.0.0.1:8000/ingest/<task-id>/discard
 
 口径：
 
-- **任务字段**：`id`/`status`（`pending`/`approved`/`discarded`/`failed`）/`execution`（当前 `sync`，预留 `async`）/`source`/`draft`/`precheck`/`approval`/`discard`；任务 JSON 存 `.sandbox/ingest/`，不进 `sample-vault/`。
+- **任务字段**：`id`/`status`（`running`（后台执行中）→`pending`（待审）/`failed`，`pending`→`approved`/`discarded`）/`execution`（文本/网页档 `sync`，音视频档 `async`）/`current_stage`/`worker_pid`（running 期间）/`source`/`draft`/`precheck`/`approval`/`discard`；任务 JSON 存 `.sandbox/ingest/`，不进 `sample-vault/`。
+- **异步摄入（音视频档）**：`POST /ingest` 只做输入校验并立即返回 `status=running`、`current_stage`（首阶段 `download`）与 `worker_pid`；下载→抽音频→转录→提炼→预检在后台线程（标准库 `threading`，无外部队列依赖）执行，每阶段起止实时写进任务 JSON（`stages[]` 的 `running` 占位→`done`/`failed`，`current_stage` 同步更新），`GET /ingest/{id}` 轮询可见 `stages` 与实时 `elapsed_ms`，完成后自动转 `pending` 或 `failed`。进程重启/工作线程丢失的 `running` 任务不再假装在跑：启动时 `recover_stale_tasks()` 与读取路径都会把它标 `failed`（`error.code=interrupted`、`stage` 为最后阶段、`running` 阶段改 `failed`）；文本/网页档仍同步执行（`execution=sync`），行为与旧版一致。
 - **提炼**：LLM 走现有 `MEMLAYERS_LLM_*`，产出候选 `title`/`points`/`source`/`suggested_layer`/`content`；未配置、调用失败或返回非法 JSON 时降级摘录式（标题 + 首段 + 来源链接），`mode` 标明 `llm` 或 `extractive`，错误详情不回显密钥。`suggested_layer` 只是建议，approve 仍按 `/feed` 规则引擎判定落点。
 - **预检**：候选与现有库 hybrid 检索比对（索引自动增量刷新），`similar` 给已有相似条目路径 + 分数（阈值 `0.048`，与 `low_confidence` hybrid 阈值同源），`conflicts` 标同主题不同值候选（端口/版本/日期/价格/主机，复用 dream 自动口径，`topic` 为值类型）；**只标注不拦截**，索引/模型不可用时预检降级说明原因，不阻断建任务。
 - **抓取**：仅 `http/https` 网页，2MB / 2 万字符上限；失败（非法协议、HTTP 错误、网络、体积、非 HTML/音视频/二进制、抽不到正文）返回明确中文错误与降级建议——音视频指向媒体链路，其他给 `text` 模式降级提示，不静默。
@@ -377,21 +378,21 @@ pip install -e ".[media]"          # 等价于 pip install -r requirements-media
 - **抽音频**：ffmpeg 转 16kHz 单声道 PCM WAV。
 - **ASR**：faster-whisper `1.2.1` 本地推理（`av` 锁 `16.1.0`：faster-whisper 1.2.1 调 `av.open(metadata_errors=...)`，PyAV 19 已移除该参数，不锁会直接 `TypeError`）。默认档 `large-v3`（官方 HF `Systran/faster-whisper-large-v3`，默认锁 revision，`MEMLAYERS_ASR_REVISION` 可覆盖），设备默认 `cpu` + `int8`（6GB 显存放不下 large-v3；`MEMLAYERS_ASR_DEVICE=cuda` + `MEMLAYERS_ASR_COMPUTE_TYPE=int8_float16` 可覆盖，实际档位如实写进任务）。转录带时间戳：`transcript.txt` 每行 `[mm:ss.s -> mm:ss.s] 文本`，`transcript.json` 保留全量 segments。
 - **流程接入**：`POST /ingest {"url": "..."}` 命中音视频（URL 后缀 `.mp4/.m4a/.mp3/…` 或视频站点 douyin/youtube/bilibili/…），或网页响应 `audio/*`/`video/*` 时自动走媒体链路；转录文本进入现有提炼（LLM / 摘录式降级）→ 预检（similar/conflict 只标注）→ 待审 `pending`，**默认不落盘**，`approve` 才写沙盒。
-- **状态与耗时（不假装实时）**：`execution` 仍为 `sync`（同步长耗时如实标注，第一版不做真 async）；`stages[]` 逐阶段记录 `name/status/duration_ms/detail`（`download`/`audio_extract`/`transcribe`/`refine`/`precheck`，本地文件投喂的 `download` 为 `skipped`），任务顶层 `duration_ms` 为总耗时；`media.asr` 记录实际档位与速度（`model`/`model_revision`/`device`/`compute_type`/`language`/`segment_count`/`chars`/`transcribe_s`/`audio_duration_s`/`speed_x_realtime`）。
+- **状态与耗时（真异步，不假装实时）**：媒体档 `execution=async`，`POST /ingest` 立即返回 `status=running`，`stages[]` 逐阶段实时记录 `name/status/duration_ms/detail`（`download`/`audio_extract`/`transcribe`/`refine`/`precheck`，`running` 占位→`done`/`failed`；本地文件投喂的 `download` 为 `skipped`），`GET /ingest/{id}` 轮询 `current_stage` 与实时 `elapsed_ms`，完成转 `pending`/`failed`；任务顶层 `duration_ms` 为总耗时。`media.asr` 记录实际档位与速度（`model`/`model_revision`/`device`/`compute_type`/`language`/`segment_count`/`chars`/`transcribe_s`/`audio_duration_s`/`speed_x_realtime`）。文本/网页档 `execution=sync`。
 - **降级三档**：
-  1. 自动抓取失败（反爬/登录态/链接失效/不支持）→ `422`/`502`，`detail` 为对象：`message`（中文原因）、`task_id`、`stage`、`code`（`cookies_required`/`unsupported_url`/`not_found`/`blocked`/`timeout`/`missing_dependency`…）、`hint`（提示改用 `text` 模式粘贴转录文本，或把文件放进 `.sandbox/ingest/inbox/` 用 `media_file` 投喂）、`stages`；
+  1. 自动抓取失败（反爬/登录态/链接失效/不支持）：网页档同步返回 `422`/`502` 与中文错误；媒体档先返回 `running` 任务，失败后轮询 `GET /ingest/{id}` 得 `status=failed` + `error` 对象：`stage`、`code`（`cookies_required`/`unsupported_url`/`not_found`/`blocked`/`timeout`/`missing_dependency`…）、`message`（中文原因）、`hint`（提示改用 `text` 模式粘贴转录文本，或把文件放进 `.sandbox/ingest/inbox/` 用 `media_file` 投喂），`stages` 保留失败阶段；
   2. 手动投喂：`POST /ingest {"text": "..."}`，或 `POST /ingest {"media_file": "文件名"}`（只收 inbox 内纯文件名 + 音视频后缀，拒绝路径穿越，跳过下载直接抽音频转写）；
   3. 失败留档：媒体链路失败落一条 `status=failed` 任务（`error.stage/code/message/hint` + 已执行阶段耗时），`GET /ingest?status=failed` 可查，**不静默丢弃**。
 - **沙盒与安全**：媒体文件、16k wav、`transcript.txt/json` 只落 `.sandbox/ingest/media/<task_id>/`，不进源 vault；错误详情脱敏（URL 查询串/签名、密钥不回显）。
 
-实测（2027-01-01，Windows + RTX 4050 Laptop 6GB + 16 线程 CPU；验收素材为维护者提供的抖音技术视频，时长 235.0s）：
+实测（2027-01-01 同步版数据，Windows + RTX 4050 Laptop 6GB + 16 线程 CPU；现媒体档异步，失败/进度改由轮询 `GET /ingest/{id}` 查看；验收素材为维护者提供的抖音技术视频，时长 235.0s）：
 
 - 链接直投 yt-dlp：抖音要求新鲜 Cookie（`Fresh cookies (not necessarily logged in) are needed`）→ `422` + `cookies_required` + failed 任务，`hint` 指向 `text`/`media_file`；
 - 素材音频走全链：yt-dlp 下载 0.9s → ffmpeg 抽音频 0.3s → faster-whisper `large-v3` CPU `int8` 转写 227.7s / 235.0s ≈ **1.03× 实时**（137 段、1363 字）→ refine 13.7s（本地 LLM 返回非 JSON，按既有口径摘录式降级）→ 预检 0.5s（4 相似 / 2 冲突只标注不拦截）：任务 `pending` 只进待审，未落盘。
 
 ### 待审入口：前端 / CLI / MCP
 
-前端页面「投喂判定」下方有「摄入待审」玻璃面板：待审卡片展示标题、候选要点、来源、mode 徽标（`llm` / `extractive` 并带 `degrade_reason`）、建议层级、相似与冲突标注、阶段耗时；「确认入库」→ `POST /ingest/{id}/approve`，「丢弃」→ `POST /ingest/{id}/discard`；`failed` 任务不隐藏，红色卡片展示错误码、失败阶段、原因与降级提示；390px 窄屏单列不溢出。
+前端页面「投喂判定」下方有「摄入待审」玻璃面板：待审卡片展示标题、候选要点、来源、mode 徽标（`llm` / `extractive` 并带 `degrade_reason`）、建议层级、相似与冲突标注、阶段耗时；运行中（`running`）任务显示蓝色进度卡片（当前阶段 + 已用耗时 + 阶段进度），面板每 1.5s 轮询 `GET /ingest/{id}`，全部完成后自动刷新为待审/失败卡片并提示；「确认入库」→ `POST /ingest/{id}/approve`，「丢弃」→ `POST /ingest/{id}/discard`；`failed` 任务不隐藏，红色卡片展示错误码、失败阶段、原因与降级提示；390px 窄屏单列不溢出。
 
 CLI（`python -m backend.ingest_cli`，直连后端逻辑、不经 HTTP，退出码 0/1）：
 
@@ -401,7 +402,8 @@ python -m backend.ingest_cli list --status failed      # approved/discarded/fail
 python -m backend.ingest_cli show <task_id>            # 要点/来源/预检/阶段耗时/失败原因/回执
 python -m backend.ingest_cli approve <task_id>         # 确认入库（落沙盒副本）
 python -m backend.ingest_cli discard <task_id>         # 丢弃（只改状态）
-python -m backend.ingest_cli add "<url 或 文本>" [--title 标题]
+python -m backend.ingest_cli list --status running         # 也支持 running（显示当前阶段与已用耗时）
+python -m backend.ingest_cli add "<url 或 文本>" [--title 标题] [--wait]   # 媒体任务异步，--wait 等完成
 ```
 
 MCP 侧仅写开关打开时注册 `ingest_url` / `list_pending` 两件，**不暴露 approve/discard**（详见「MCP 接入」）。
@@ -502,7 +504,7 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
   - 启动闸门读取的是 `MEMLAYERS_HOST` 环境变量；若改用 `uvicorn backend.app:app --host 0.0.0.0` 绕过 `python -m backend.app`，闸门不会生效，请自行同时设置 `MEMLAYERS_TOKEN`（或一并设 `MEMLAYERS_HOST`）。
   - `/docs` 与 `/openapi.json` 只暴露接口描述，不包含记忆数据，未纳入令牌保护。
   - 需要 HTTPS 时请放在反向代理（Nginx/Caddy 等）后终止 TLS，Bearer token 在明文 HTTP 上可被链路抓包。
-  - MCP 写工具默认关闭，批准入库不进 MCP（不暴露 approve/discard），`ingest_url` 只建 `pending` 任务。
+  - MCP 写工具默认关闭，批准入库不进 MCP（不暴露 approve/discard），`ingest_url` 只建任务（媒体链接异步返回任务 id 与 `poll` 轮询提示，网页档同步 `pending`）。
 
 ## 路线图与已知限制（v0.5.0）
 
@@ -511,13 +513,13 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 - **第一期 · 记忆层可视化**（已完成）：四层流转、保鲜衰减时间轴、dream 归并 diff、投喂判定交互 —— 单页前端收口（静态托管 + 四层玻璃板 + 时间轴筛选 + 投喂闭环 + dream 演示）
 - **第二期 · 本地 RAG 问答**（已完成）：切分索引 + 混合检索（RRF k=30）+ 保鲜降权 + 单值与语义冲突标注 + 冲突对补入 + 覆盖率拒答 + `/ask` 问答与前端问答区 + 公开评估集 v1.1（hybrid/vector Recall@5 0.9444、冲突 1.0、拒答 1.0）+ 真实库私有集 20 题聚合评估
 - **第三期 · 内容摄入流水线**（已完成）：文本/网页/音视频（yt-dlp + faster-whisper）→ 提炼（LLM / 摘录式降级）→ 预检（相似/冲突只标注）→ `pending` 待审 → 人工 approve；前端待审区、CLI、MCP（仅建任务与看待审）三处入口
-- **下一阶段候选**（未排期）：真正的异步摄入（任务模型已预留 `execution: async`）；引用正确率提升；写后索引同步；扩充真实库评估与阈值复核
+- **下一阶段候选**（未排期）：引用正确率提升；写后索引同步；扩充真实库评估与阈值复核
 
 已知限制：
 
 - **抖音链接需 Cookie**：链接直投常被 Cookie 墙拦下（`cookies_required`），不抓 cookie、不自动登录、不做反爬对抗，请走降级路径手动投喂（`text` 或 `media_file`）。
-- **ASR CPU 约 1× 实时**：本地 faster-whisper `large-v3` 默认 CPU `int8`（6GB 显存放不下），长音频同步耗时长（实测 235s 音频 ≈ 227.7s），`execution` 仍为 `sync`。
-- **approve 不暴露给 MCP**：MCP 只有 `ingest_url` / `list_pending`，批准入库必须由人在网页面板、REST 或 CLI 确认。
+- **ASR CPU 约 1× 实时**：本地 faster-whisper `large-v3` 默认 CPU `int8`（6GB 显存放不下），长音频仍耗时长（实测 235s 音频 ≈ 227.7s）；媒体档已改后台异步（`execution=async`），POST 立即返回 `running`，轮询 `GET /ingest/{id}` 看阶段进度；文本/网页档仍同步。
+- **approve 不暴露给 MCP**：MCP 只有 `ingest_url` / `list_pending`，批准入库必须由人在网页面板、REST 或 CLI 确认；媒体任务在后台线程执行，进程重启会把遗留 `running` 任务标 `failed`（`interrupted`），不会自动续跑。
 - **语义画像已预计算进索引**：条目语义画像（主题词 / 具名键 / 正负从句）随增量建索引落库 `semantic_profiles` 表，查询直接读库比对，不再扫描条目正文；私有库（53 条 / 927 chunk）p50 由 50.24 / 63.79 / 65.23 ms 降到 18.27 / 24.21 / 23.67 ms（keyword / hybrid / vector），公开样本库 4.56 / 9.79 / 9.52 ms。旧索引缺画像时查询降级现算、不报错，下次增量重建自动补建画像（不重算向量）。
 - **语义冲突宁漏勿错杀**：只认同主题（主题词重合 ≥4）+ 同具名键 + 正负对立 + 对立从句提及对方标题主题词，归档/会话/快照/画像/索引/变更日志不作冲突源；同类型多值、同向表述、擦边提及不标（合成负例 0 误报，私有 53 条检出 2 对均为期望冲突对）。
 - **私有集无依据拒答不硬调**：keyword / vector 私有拒答率仍 0.75（各 1 题漏拒）；为拦住它会拖掉公开集指标，覆盖率阈值 0.65 与 vector 距离 0.558 维持不动；hybrid 阈值 0.054 → 0.048 只用于救回私有 2 道被误拒的支持题（公开拒答率 1.0 不变）。

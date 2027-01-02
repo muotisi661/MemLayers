@@ -11,7 +11,8 @@
 - feed_memory：复用 app.run_feed（与 REST POST /feed 同判定、同沙盒口径，走同一把写锁）
 - dream_preview：复用 app.run_dream_preview（只读预览，不落盘）
 - dream_apply：复用 app.run_dream_apply（与 REST POST /dream/apply 同锁同重检，只写沙盒副本）
-- ingest_url：复用 app.post_ingest（与 REST POST /ingest 同口径：只建待审 pending 任务，不落盘记忆库）
+- ingest_url：复用 app.post_ingest（与 REST POST /ingest 同口径：不落盘记忆库；媒体链接立即返回
+  status=running 的任务 id 与轮询提示 poll，完成后变 pending 待审；文本/网页档同步落 pending）
 - list_pending：复用 app.get_ingest_list(status="pending")（待审任务摘要，与 REST GET /ingest?status=pending 同字段）
 M15 红线：不暴露 approve/discard——批准留给人（网页面板 / REST / CLI），工具描述写明。
 
@@ -59,7 +60,9 @@ _WRITE_INSTRUCTIONS = (
     "POST /sandbox/reset 可恢复），判定口径与 REST POST /feed 一致；dream_preview 只读预览、"
     "不改库并返回 fingerprint；dream_apply 应用归并前必须先经 dream_preview 拿到 fingerprint "
     "并以 expected 传入，预览后状态已变会被拒绝（409）且不改写任何文件，写入同样只落沙盒副本。"
-    "ingest_url 只建待审（pending）摄入任务、不写入记忆库，list_pending 查看待审摘要；"
+    "ingest_url 只建摄入任务、不写入记忆库：媒体链接后台异步执行（execution=async），"
+    "立即返回任务 id 与 poll 轮询提示（GET /ingest/{id} 看 current_stage/stages/耗时），"
+    "完成后转 pending 待审；list_pending 查看待审摘要；"
     "不提供 approve/discard——是否入库必须由人确认（网页面板 / REST / CLI）。"
 )
 
@@ -274,21 +277,36 @@ def create_server(write: bool | None = None) -> MCPServer:
 
         @srv.tool(
             description=(
-                "按链接建 MemLayers 摄入任务（待审，写工具）：薄封装 POST /ingest，口径一致——"
-                "网页走抓取抽正文、音视频链接走下载+转录、提炼（LLM 或摘录式降级）与预检"
-                "（相似/冲突只标注不拦截）后落成 status=pending 的任务，**默认不写入记忆库**；"
-                "任务与候选存 .sandbox/ingest/，源 vault 只读。抓取/媒体失败返回明确中文错误"
-                "（含 stage/code/hint 降级提示，失败任务保留可查）。"
+                "按链接建 MemLayers 摄入任务（写工具）：薄封装 POST /ingest，口径一致，**默认不写入记忆库**。"
+                "网页链接同步完成抓取抽正文、提炼（LLM 或摘录式降级）与预检（相似/冲突只标注不拦截），"
+                "直接返回 status=pending 的待审任务；音视频链接（含响应为音视频流）改为后台异步执行"
+                "（execution=async），本工具**立即返回 status=running 的任务 id 与 poll 字段"
+                "（含状态查询地址 /ingest/{id}、建议轮询间隔）**，轮询 GET /ingest/{id} 看 current_stage/"
+                "stages/elapsed_ms，完成变 pending（待审）或 failed（error 含 stage/code/hint）。"
+                "任务与候选存 .sandbox/ingest/，源 vault 只读；抓取失败返回明确中文错误。"
                 "本工具只建任务，**不提供 approve/discard**：是否入库必须由人在网页面板、"
                 "REST POST /ingest/{id}/approve 或 CLI 里确认。"
             )
         )
         def ingest_url(url: str) -> dict:
-            """按链接建待审摄入任务（不落盘记忆库；批准留给人）。"""
+            """按链接建摄入任务（不落盘记忆库）；媒体链接立即返回任务 id 与轮询提示。"""
             try:
-                return api.post_ingest(api.IngestRequest(url=url))
+                task = api.post_ingest(api.IngestRequest(url=url))
             except HTTPException as exc:
                 raise ToolError(_http_error_text(exc)) from exc
+            if task.get("status") == "running":
+                task_id = task.get("id")
+                task["poll"] = {
+                    "task_id": task_id,
+                    "interval_ms": 2000,
+                    "status_url": f"/ingest/{task_id}",
+                    "hint": (
+                        "媒体摄入在后台线程执行（execution=async）：请轮询 GET /ingest/{task_id} "
+                        "看 current_stage/stages/elapsed_ms，直到 status 变为 pending（待审）或 failed；"
+                        "list_pending 只列已完成待审任务，不含 running。"
+                    ),
+                }
+            return task
 
         @srv.tool(
             description=(

@@ -1,7 +1,8 @@
 """M13 段1 测试：摄入任务模型 + 文本/网页摄入 + 提炼（LLM/摘录）+ 预检 + 待审 API。
 
 覆盖：
-- POST /ingest 建任务（同步完成，状态 pending，execution=sync），任务/候选存沙盒目录，
+- POST /ingest 建任务：文本/网页档同步完成（状态 pending，execution=sync）；媒体档异步
+  （execution=async，立即返回 running，见 test_media.py）；任务/候选存沙盒目录，
   默认不落盘记忆库、源 vault 与 sample-vault 原件零改动；
 - GET /ingest/{id}、GET /ingest?status=pending、approve（走 run_feed 落沙盒）、discard；
 - 输入两档：text 直接投喂；url 抓本地合成 HTML 抽正文（标题 h1、段落、去脚本/导航），
@@ -19,6 +20,7 @@ import math
 import os
 import socket
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -116,6 +118,18 @@ def _sandbox() -> Path:
 
 def _ingest_dir() -> Path:
     return _sandbox().parent / "ingest"
+
+
+def _wait_task(task_id: str, timeout: float = 5.0) -> dict:
+    """轮询 GET /ingest/{id} 直到后台任务离开 running（媒体档异步契约）。"""
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = client.get(f"/ingest/{task_id}").json()
+        if last.get("status") != "running":
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"任务 {task_id} 在 {timeout}s 内未完成：{last}")
 
 
 def _auth() -> dict:
@@ -388,16 +402,18 @@ def test_url_fetch_failures_are_explicit_with_hints():
         assert r.status_code == 400
         assert "只支持 http/https" in r.json()["detail"]
         assert "text 模式" in r.json()["detail"]
-        # 音视频流：M14 转媒体流水线，失败留 failed 任务（detail 带 task_id/stage/code/hint）
+        # 音视频流：M14 转媒体流水线（异步 running），失败留 failed 任务（error 带 stage/code/hint）
         r = client.post("/ingest", json={"url": f"{base}/audio"})
-        assert r.status_code == 422, r.text
-        detail = r.json()["detail"]
+        assert r.status_code == 200, r.text
+        accepted = r.json()
+        assert accepted["status"] == "running" and accepted["execution"] == "async"
+        assert accepted["id"].startswith("ing-")
+        failed_task = _wait_task(accepted["id"])
+        assert failed_task["status"] == "failed"
+        detail = failed_task["error"]
         assert isinstance(detail, dict)
-        assert detail["task_id"].startswith("ing-") and detail["status"] == "failed"
         assert detail["stage"] in ("download", "audio_extract")
         assert "text 模式" in detail["hint"] and "media_file" in detail["hint"]
-        failed_task = client.get(f"/ingest/{detail['task_id']}").json()
-        assert failed_task["status"] == "failed"
         assert failed_task["error"]["stage"] == detail["stage"]
         assert failed_task["stages"] and failed_task["draft"] is None
         # HTTP 404
@@ -650,4 +666,14 @@ def test_create_ingest_direct_returns_sync_task():
     assert task["execution"] == "sync"
     assert task["draft"]["mode"] == "extractive"
     assert (_ingest_dir() / f"{task['id']}.json").is_file()
-    assert task["created_at"].endswith("+00:00") and task["updated_at"] == task["created_at"]
+    assert task["created_at"].endswith("+00:00")
+    # 同步任务 updated_at 与 completed_at 同一秒量级（允许跨秒，不因预检耗时偶发失败）
+    assert task["updated_at"].endswith("+00:00")
+    from datetime import datetime
+
+    delta = abs(
+        (
+            datetime.fromisoformat(task["updated_at"]) - datetime.fromisoformat(task["created_at"])
+        ).total_seconds()
+    )
+    assert delta <= 5

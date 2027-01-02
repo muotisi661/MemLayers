@@ -254,6 +254,27 @@ def test_index_wires_review_apis_and_failed_cards():
     assert "t.status === 'failed'" in html
 
 
+def test_index_polls_running_review_tasks_and_auto_refreshes():
+    """异步摄入：待审区渲染 running 卡片（当前阶段 + 已用耗时），定时轮询并在完成后自动刷新。"""
+    html = client.get("/").text
+    assert "REVIEW_POLL_MS" in html
+    assert "scheduleReviewPoll" in html
+    assert "reviewRunningCard" in html
+    assert "review-card running" in html
+    assert "data-status=\"running\"" in html
+    assert "current_stage" in html
+    assert "elapsed_ms" in html
+    assert "t.status === 'running'" in html
+    assert "后台任务完成" in html
+    assert "setTimeout" in html
+    # 轮询覆盖 running：待审列表过滤 running，卡片渲染分派 running（无确认/丢弃按钮）
+    assert "t.status === 'failed' || t.status === 'running'" in html
+    assert "if (t.status === 'running') return reviewRunningCard(t)" in html
+    running_fn = html.split("function reviewRunningCard(t)", 1)[1].split("function reviewFailedCard(t)", 1)[0]
+    assert "确认入库" not in running_fn and "data-action" not in running_fn
+    assert "自动轮询" in running_fn
+
+
 def test_review_mobile_no_overflow_rules():
     """M15：待审区 390px 不溢出防线：窄屏面板 padding、卡片单列头部、按钮平分、长文本断行。"""
     html = client.get("/").text

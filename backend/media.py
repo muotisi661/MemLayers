@@ -494,6 +494,16 @@ def _rel_to_ingest(path: Path, ingest_root: Path) -> str:
         return Path(path).name
 
 
+def _emit(on_stage, event: dict) -> None:
+    """阶段事件回调（异步摄入实时更新进度用）：回调异常不能打断流水线。"""
+    if on_stage is None:
+        return
+    try:
+        on_stage(event)
+    except Exception:
+        pass
+
+
 def run_media_pipeline(
     *,
     task_id: str,
@@ -504,10 +514,12 @@ def run_media_pipeline(
     audio_extractor=None,
     transcriber=None,
     asr_params: dict | None = None,
+    on_stage=None,
 ) -> dict:
     """媒体链路核心：下载（或本地文件）→ 抽音频 → 转录；逐步记录阶段与耗时。
 
-    任一步失败都抛 MediaError（带 stage/code/hint），由 ingest 层落 failed 任务。
+    on_stage 非空时按阶段发出事件（stage_start / stage_end，含 name/status/duration_ms/detail），
+    供异步摄入把进度实时写进任务 JSON；任一步失败都抛 MediaError（带 stage/code/hint）。
     """
     if (url is None) == (source_file is None):
         raise MediaError("媒体链路需要 url 或 source_file 二选一", stage="download", code="bad_request", status_code=400)
@@ -518,13 +530,16 @@ def run_media_pipeline(
 
     # 阶段 1：下载（本地文件模式跳过下载，直接进入抽音频）
     download_meta: dict
+    _emit(on_stage, {"type": "stage_start", "name": "download"})
     if url:
         started = time.monotonic()
         do_download = downloader or default_downloader
         try:
             info = do_download(url, work_dir)
         except MediaError as exc:
-            stages.append(_stage("download", "failed", started, exc.message))
+            entry = _stage("download", "failed", started, exc.message)
+            stages.append(entry)
+            _emit(on_stage, {"type": "stage_end", **entry})
             exc.stages = stages
             raise
         elapsed = round(time.monotonic() - started, 3)
@@ -537,7 +552,9 @@ def run_media_pipeline(
             "downloaded_path": _rel_to_ingest(src_path, ingest_root),
             "download_s": elapsed,
         }
-        stages.append(_stage("download", "done", started, f"下载 {download_meta['filesize_bytes'] or 0} 字节"))
+        entry = _stage("download", "done", started, f"下载 {download_meta['filesize_bytes'] or 0} 字节")
+        stages.append(entry)
+        _emit(on_stage, {"type": "stage_end", **entry})
     else:
         src_path = Path(source_file)
         download_meta = {
@@ -549,20 +566,27 @@ def run_media_pipeline(
             "download_s": 0.0,
             "skipped": True,
         }
-        stages.append(_stage("download", "skipped", None, "本地文件投喂，跳过下载"))
+        entry = _stage("download", "skipped", None, "本地文件投喂，跳过下载")
+        stages.append(entry)
+        _emit(on_stage, {"type": "stage_end", **entry})
     media_info["download"] = download_meta
 
     # 阶段 2：ffmpeg 抽 16k 单声道音频
+    _emit(on_stage, {"type": "stage_start", "name": "audio_extract"})
     started = time.monotonic()
     wav_path = work_dir / "audio.wav"
     extractor = audio_extractor or extract_audio
     try:
         audio_info = extractor(src_path, wav_path)
     except MediaError as exc:
-        stages.append(_stage("audio_extract", "failed", started, exc.message))
+        entry = _stage("audio_extract", "failed", started, exc.message)
+        stages.append(entry)
+        _emit(on_stage, {"type": "stage_end", **entry})
         exc.stages = stages
         raise
-    stages.append(_stage("audio_extract", "done", started, "16kHz 单声道 PCM"))
+    entry = _stage("audio_extract", "done", started, "16kHz 单声道 PCM")
+    stages.append(entry)
+    _emit(on_stage, {"type": "stage_end", **entry})
     media_info["audio"] = {
         "path": _rel_to_ingest(wav_path, ingest_root),
         "sample_rate": audio_info.get("sample_rate", 16000),
@@ -572,14 +596,19 @@ def run_media_pipeline(
     }
 
     # 阶段 3：本地 faster-whisper 转录（带时间戳）
+    _emit(on_stage, {"type": "stage_start", "name": "transcribe"})
     started = time.monotonic()
     try:
         result = transcribe_audio(wav_path, params=asr_params, transcriber=transcriber)
     except MediaError as exc:
-        stages.append(_stage("transcribe", "failed", started, exc.message))
+        entry = _stage("transcribe", "failed", started, exc.message)
+        stages.append(entry)
+        _emit(on_stage, {"type": "stage_end", **entry})
         exc.stages = stages
         raise
-    stages.append(_stage("transcribe", "done", started, f"模型 {result['model']}，{result['segment_count']} 段"))
+    entry = _stage("transcribe", "done", started, f"模型 {result['model']}，{result['segment_count']} 段")
+    stages.append(entry)
+    _emit(on_stage, {"type": "stage_end", **entry})
     result = postprocess_transcript(result)
     files = write_transcript_files(work_dir, result)
     media_info["asr"] = {

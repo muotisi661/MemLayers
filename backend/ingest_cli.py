@@ -5,7 +5,8 @@
 - show <task_id>      任务详情：候选要点、来源、预检相似/冲突、阶段耗时、错误与回执
 - approve <task_id>   确认入库（复用 app.approve_ingest：写锁内走 run_feed(apply=True) 落沙盒）
 - discard <task_id>   丢弃待审任务（复用 app.discard_ingest：只改状态，不写记忆库）
-- add <url|text> [--title 标题]  建摄入任务（http(s):// 开头按 url 投喂，其余按 text）
+- add <url|text> [--title 标题] [--wait]  建摄入任务（http(s):// 开头按 url 投喂，其余按 text）；
+  媒体链接后台异步执行（execution=async，立即返回 running + 当前阶段），加 --wait 则等完成
 
 口径：approve 才落盘记忆库、未落盘（如 L0 满）保持 pending；任务与候选存
 .sandbox/ingest/（MEMLAYERS_INGEST_DIR 可覆盖），不进源 vault。退出码 0 成功 / 1 失败。
@@ -27,6 +28,7 @@ from .app import (
     get_ingest_list,
     post_ingest,
 )
+from .ingest import wait_for_task
 
 STATUS_CHOICES = ("pending", "approved", "discarded", "failed", "all")
 
@@ -139,6 +141,9 @@ def cmd_list(args) -> int:
         ]
         if item.get("status") != "pending":
             bits.insert(0, f"状态 {item.get('status')}")
+        if item.get("status") == "running":
+            bits.insert(1, f"阶段 {item.get('current_stage') or '—'}")
+            bits.insert(2, f"已用 {_fmt_ms(item.get('elapsed_ms'))}")
         if item.get("error_code"):
             bits.append(f"错误码 {item.get('error_code')}")
         source = item.get("source_url") or item.get("source_type") or "—"
@@ -158,6 +163,8 @@ def cmd_show(args) -> int:
 
     print(f"任务 {task.get('id')}")
     print(f"状态：{task.get('status')} · execution={task.get('execution')}")
+    if task.get("status") == "running":
+        print(f"当前阶段：{task.get('current_stage') or '—'} · 已用 {_fmt_ms(task.get('elapsed_ms'))}（后台执行中，稍后重新 show）")
     print(f"标题：{task.get('title') or '（无标题）'}")
     print(f"来源：{_source_text(task.get('source'))}")
     print(f"创建：{task.get('created_at')} · 更新：{task.get('updated_at')} · 耗时 {_fmt_ms(task.get('duration_ms'))}")
@@ -222,6 +229,20 @@ def cmd_add(args) -> int:
     else:
         req.text = content
     task = post_ingest(req)
+    if getattr(args, "wait", False) and task.get("status") == "running":
+        task = wait_for_task(task["id"], timeout=getattr(args, "timeout", 600.0))
+    if task.get("status") == "running":
+        print(f"已建后台任务：{task.get('id')}（状态 running · execution={task.get('execution')}，未落盘）")
+        print(f"当前阶段：{task.get('current_stage') or '—'}")
+        print(f"下一步：python -m backend.ingest_cli show {task.get('id')} 轮询进度，或下次 add 加 --wait")
+        return 0
+    if task.get("status") == "failed":
+        err = task.get("error") or {}
+        print(f"任务失败：{task.get('id')}（状态 failed，阶段 {err.get('stage') or '—'}，错误码 {err.get('code') or '—'}）")
+        print(f"原因：{err.get('message') or '—'}")
+        if err.get("hint"):
+            print(f"降级提示：{err['hint']}")
+        return 1
     title = task.get("title") or "（无标题）"
     draft = task.get("draft") or {}
     print(f"已建任务：{task.get('id')}（状态 {task.get('status')}，未落盘）")
@@ -263,6 +284,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_add = sub.add_parser("add", help="建摄入任务（url 或文本）")
     p_add.add_argument("content", help="http(s) 链接按 url 投喂，其余按 text 投喂")
     p_add.add_argument("--title", default=None, help="可选标题，覆盖提炼标题")
+    p_add.add_argument("--wait", action="store_true", help="媒体异步任务等待完成再输出（默认立即返回 running）")
+    p_add.add_argument("--timeout", type=float, default=600.0, help="--wait 最长等待秒数（默认 600）")
     p_add.set_defaults(func=cmd_add)
     return parser
 
