@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — 优化段4+5：写后索引自动增量同步 + 小清理（2027-01-03）
+
+写沙盒后检索看不到新内容的断点补齐：feed / dream_apply / approve 写完自动对受影响文件做单文件增量索引更新，失败标记 dirty 由检索前自动刷新兜底；MCP 写开关下新增手动 `rebuild_index` 工具。
+
+- **写后单文件增量同步**（`backend/indexer.py`、`backend/app.py`）：`rebuild_index` 新增 `paths` 参数（只解析并重算指定相对路径的 chunk、向量与语义画像，不扫全库），新增 `update_index_files` 单文件增量入口；`POST /feed`、`POST /dream/apply`、`POST /ingest/{id}/approve`（REST / MCP `feed_memory` / MCP `dream_apply` / CLI `approve` 全部走同一核心）写入成功后自动调用 `sync_index_paths`，返回体新增 `index_sync` 字段（`status=updated` 带 `rebuilt_files`/`rebuilt_chunks`/`changed_paths` 等真实增量结果；索引尚未建立时 `status=skipped`，不顺手全量建库）。其余未受影响文件 hash 与向量保持不动。
+- **增量失败不回滚写入 + dirty 兜底**：增量同步任何异常只标记 dirty（索引同级 `<index>.dirty` 文件，记录受影响路径与错误原因，原子写入），写入本身保留，`index_sync.status=dirty` 且 `warnings` 附中文明示；`run_search` / `run_ask`（含 MCP `search_memories` / `ask_memory`）检索前检测到 dirty 会先按标记路径自动增量刷新并清除标记，刷新仍失败则返回明确错误（REST 400 / MCP ToolError）且保留标记；`POST /index/rebuild` 成功后清除标记。
+- **MCP 手动兜底入口**：`MEMLAYERS_MCP_WRITE=1` 时新增 `rebuild_index` 工具（复用 `POST /index/rebuild`，无参数、同字段），描述写明只操作索引不改笔记、用于外部改文件或 dirty 自动刷新失败后的兜底；默认只读面不变（开关关闭仍只有五件只读工具），写工具由五件变六件、合计十一件；`feed_memory` / `dream_apply` 工具描述与 server instructions 同步写明写后自动增量同步与 `index_sync` 语义。
+- **CLI 回执**：`ingest_cli approve` 增加索引同步结果行（已增量同步的文件/chunk 数、dirty 原因或 skipped 说明）。
+- **测试与文档**：新增 `tests/test_index_sync.py` 10 例（REST /feed 写后立即可检索且只重算单文件 + 语义画像落库、REST /dream/apply 改写后旧值消失新值可检索、REST/CLI approve 写后同步、MCP feed_memory / dream_apply 写后同步、增量失败保留写入并标记 dirty 后检索前自动刷新恢复、dirty 刷新仍失败明确报错保留标记且手动重建清标记、`update_index_files` 只动目标路径/无变更跳过/删除清 chunk、MCP `rebuild_index` 仅写开关下注册且描述与调用口径正确）；`tests/test_m12_write.py` 与 `tests/test_m15.py` 的写工具集合断言同步为六件/十一件。全量 **334** 个 pytest 用例通过（324 → 334），`ruff check backend tests eval` 无告警；README 中英文版（REST/MCP 工具表、写后同步小节、环境变量、已知限制）与落地页测试数/工具数同步更新。
+- **小清理**：确认工作区两个未跟踪残留无用后删除——`.json`（GitHub API 返回的 `refs/tags/v0.2.0` ref 响应快照）与 `memlayers_run.log`（uvicorn 本地启动请求日志）；未跟踪残留不进仓库历史。
+
 ## 未发布 — 优化段3：真正的异步摄入（2027-01-02）
 
 媒体摄入不再卡住 HTTP/MCP：音视频档（下载/抽音频/ASR 转写/提炼/预检）改后台线程执行，POST /ingest 立即返回任务，前端待审区轮询进度。文本/网页档保持同步（`execution=sync`），行为与旧版一致；两种档位由 `execution` 字段明确区分。

@@ -29,7 +29,15 @@ from .dream import (
     semantic_profile_to_dict,
 )
 from .embedding import Embedder, FastEmbedder
-from .parser import MemoryEntry, parse_vault
+from .parser import (
+    SKIP_DIR_NAMES,
+    SKIP_FILE_NAMES,
+    Freshness,
+    MemoryEntry,
+    layer_of,
+    parse_entry,
+    parse_vault,
+)
 from .sandbox import sandbox_dir
 from .tokenize import fts_text
 
@@ -340,15 +348,71 @@ def _index_compatible(db: Path, embedder: Embedder) -> bool:
     )
 
 
+def _digest_of(path: Path) -> str:
+    """文件 sha256；读取失败记空串（与全量建库口径一致）。"""
+    try:
+        return file_hash(path)
+    except OSError:
+        return ""
+
+
+def _parse_target_paths(
+    root: Path, rel_paths: list[str], today: date
+) -> dict[str, tuple[MemoryEntry, str]]:
+    """只解析指定相对路径（单文件增量用，不扫全库）；不存在/不合规路径视为已移除。"""
+    out: dict[str, tuple[MemoryEntry, str]] = {}
+    root_res = root.resolve()
+    for raw in rel_paths:
+        rel = str(raw).strip().replace("\\", "/")
+        parts = Path(rel).parts
+        if not rel or rel.startswith("/") or ".." in parts or not rel.lower().endswith(".md"):
+            continue
+        if any(part in SKIP_DIR_NAMES for part in parts) or parts[-1].lower() in SKIP_FILE_NAMES:
+            continue
+        src = (root_res / rel).resolve()
+        if root_res not in src.parents or not src.is_file():
+            continue
+        try:
+            entry = parse_entry(src, root_res, today=today)
+        except Exception as exc:  # 单文件失败不中断增量更新（与 parse_vault 同口径）
+            entry = MemoryEntry(
+                id=Path(rel).as_posix(),
+                layer=layer_of(Path(rel)),
+                path=Path(rel).as_posix(),
+                title=Path(rel).stem,
+                freshness=Freshness.MISSING,
+                warnings=[f"读取失败：{exc}"],
+            )
+        out[entry.path] = (entry, _digest_of(src))
+    return out
+
+
 def rebuild_index(
     vault_root: Path,
     db_path: Path | None = None,
     embedder: Embedder | None = None,
     today: date | None = None,
+    paths: list[str] | None = None,
 ) -> RebuildResult:
-    """增量建索引（串行化）：按文件 sha256 只重算变更/新增篇；不可复用索引时全量重建。"""
+    """增量建索引（串行化）：按文件 sha256 只重算变更/新增篇；不可复用索引时全量重建。
+
+    paths 给出时只检查/重算这些相对路径（单文件增量），其余文件不动；None 为全库增量。
+    """
     with _REBUILD_LOCK:
-        return _rebuild_locked(vault_root, db_path, embedder, today)
+        return _rebuild_locked(vault_root, db_path, embedder, today, only_paths=paths)
+
+
+def update_index_files(
+    vault_root: Path,
+    rel_paths: list[str],
+    db_path: Path | None = None,
+    embedder: Embedder | None = None,
+    today: date | None = None,
+) -> RebuildResult:
+    """单文件/少量文件增量更新：只重算指定路径的 chunk、向量与语义画像。"""
+    return rebuild_index(
+        vault_root, db_path=db_path, embedder=embedder, today=today, paths=list(rel_paths)
+    )
 
 
 def _rebuild_locked(
@@ -356,6 +420,7 @@ def _rebuild_locked(
     db_path: Path | None,
     embedder: Embedder | None,
     today: date | None,
+    only_paths: list[str] | None = None,
 ) -> RebuildResult:
     root = Path(vault_root)
     db = Path(db_path) if db_path is not None else index_path()
@@ -379,25 +444,37 @@ def _rebuild_locked(
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dim,
             full_rebuild=True,
+            changed_paths=list(only_paths) if only_paths else [],
         )
 
-    entries = parse_vault(root, today=today)
-    current: dict[str, tuple[MemoryEntry, str]] = {}
-    for entry in entries:
-        try:
-            digest = file_hash(root / entry.path)
-        except OSError:
-            digest = ""
-        current[entry.path] = (entry, digest)
+    target_paths: list[str] | None = None
+    if only_paths is not None:
+        target_paths = sorted(
+            {str(p).strip().replace("\\", "/") for p in only_paths if str(p).strip()}
+        )
+
+    if target_paths is None:
+        entries = parse_vault(root, today=today)
+        current: dict[str, tuple[MemoryEntry, str]] = {}
+        for entry in entries:
+            current[entry.path] = (entry, _digest_of(root / entry.path))
+    else:
+        current = _parse_target_paths(root, target_paths, today)
 
     conn = connect(db)
     try:
         # 旧索引可能没有画像表：按需补建，随后在增量段回填缺失/过期画像
         conn.execute(_PROFILE_TABLE_SQL)
-        stored = dict(conn.execute("SELECT path, file_hash FROM files").fetchall())
+        stored_all = dict(conn.execute("SELECT path, file_hash FROM files").fetchall())
+        if target_paths is None:
+            stored = stored_all
+        else:
+            target_set = set(target_paths)
+            stored = {p: h for p, h in stored_all.items() if p in target_set}
         removed_paths = sorted(p for p in stored if p not in current)
         changed_paths = sorted(p for p, (_, digest) in current.items() if stored.get(p) != digest)
         skipped_files = len(current) - len(changed_paths)
+        total_files = len(stored_all) - len(removed_paths)
         stored_profiles = {
             path: version
             for path, version in conn.execute(
@@ -413,7 +490,7 @@ def _rebuild_locked(
             return RebuildResult(
                 db_path=db,
                 chunk_count=total_chunks,
-                file_count=len(current),
+                file_count=total_files,
                 rebuilt_chunks=0,
                 rebuilt_files=0,
                 skipped_files=skipped_files,
@@ -487,7 +564,7 @@ def _rebuild_locked(
     return RebuildResult(
         db_path=db,
         chunk_count=total_chunks,
-        file_count=len(current),
+        file_count=total_files,
         rebuilt_chunks=len(new_chunks),
         rebuilt_files=len(changed_paths),
         skipped_files=skipped_files,
@@ -510,3 +587,151 @@ def read_meta(db_path: Path) -> dict[str, str]:
         return dict(rows)
     finally:
         conn.close()
+
+
+# ---------- 写后索引自动增量同步：dirty 标记与检索前兜底 ----------
+
+
+def _default_embedder() -> Embedder:
+    """延迟取默认 embedder（调用时读 backend.embedding.make_embedder，测试可覆盖）。"""
+    from .embedding import make_embedder
+
+    return make_embedder()
+
+
+def dirty_marker_path(db_path: Path) -> Path:
+    """dirty 标记文件：与索引文件同级（<index>.dirty），reset/重写索引都不会误碰。"""
+    return Path(db_path).with_name(Path(db_path).name + ".dirty")
+
+
+def read_dirty_marker(db_path: Path) -> dict | None:
+    """读取 dirty 标记（不存在/损坏返回 None）。"""
+    marker = dirty_marker_path(db_path)
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data["paths"] = [str(p) for p in data.get("paths") or [] if str(p).strip()]
+    return data
+
+
+def _write_dirty_marker(db_path: Path, payload: dict) -> None:
+    marker = dirty_marker_path(db_path)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, marker)
+
+
+def mark_dirty(db_path: Path, paths: list[str], error: str) -> dict:
+    """标记索引 dirty：合并已有待刷新路径，原子写标记文件。"""
+    existing = read_dirty_marker(db_path) or {}
+    merged = sorted(set(existing.get("paths") or []) | {str(p).strip() for p in paths if str(p).strip()})
+    payload = {
+        "paths": merged,
+        "error": error,
+        "marked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    _write_dirty_marker(db_path, payload)
+    return payload
+
+
+def clear_dirty_marker(db_path: Path, synced_paths: list[str] | None = None) -> None:
+    """清除 dirty 标记：synced_paths 为 None 全清，否则只移除已同步路径、保留其余待刷新路径。"""
+    marker = dirty_marker_path(db_path)
+    if synced_paths is None:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    existing = read_dirty_marker(db_path)
+    if not existing:
+        return
+    remaining = sorted(
+        set(existing.get("paths") or []) - {str(p).strip() for p in synced_paths}
+    )
+    if not remaining:
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    _write_dirty_marker(db_path, {**existing, "paths": remaining})
+
+
+def sync_index_paths(
+    vault_root: Path,
+    rel_paths: list[str],
+    db_path: Path | None = None,
+    embedder: Embedder | None = None,
+    today: date | None = None,
+) -> dict:
+    """写路径完成后对受影响文件做增量索引同步（复用增量逻辑与语义画像）。
+
+    - 索引尚未建立时跳过（写操作只落沙盒，不顺手全量建库）；
+    - 失败不回滚写入：把受影响路径写入 dirty 标记，返回 status=dirty + error，
+      待下次检索前 refresh_if_dirty 自动重试。
+    """
+    db = Path(db_path) if db_path is not None else index_path()
+    paths = sorted({str(p).strip() for p in rel_paths if str(p).strip()})
+    base = {"paths": paths}
+    if not paths:
+        return {**base, "status": "skipped", "detail": "无受影响文件"}
+    if not db.is_file():
+        return {
+            **base,
+            "status": "skipped",
+            "detail": "索引尚未建立（未自动建库，POST /index/rebuild 可建库）",
+        }
+    try:
+        emb = embedder if embedder is not None else _default_embedder()
+        result = update_index_files(vault_root, paths, db_path=db, embedder=emb, today=today)
+    except Exception as exc:  # 任何增量失败都不影响已落盘写入
+        error = f"{type(exc).__name__}: {exc}"
+        mark_dirty(db, paths, error)
+        return {
+            **base,
+            "status": "dirty",
+            "error": error,
+            "detail": "写入已保留；索引已标记 dirty，下次检索前会自动重试增量刷新",
+        }
+    clear_dirty_marker(db, synced_paths=paths)
+    payload = result.as_dict()
+    payload.update(base)
+    payload["status"] = "updated"
+    return payload
+
+
+def refresh_if_dirty(
+    vault_root: Path,
+    db_path: Path | None = None,
+    embedder: Embedder | None = None,
+    today: date | None = None,
+) -> dict | None:
+    """检索前兜底：存在 dirty 标记时按标记路径增量刷新索引，成功后清除标记。"""
+    db = Path(db_path) if db_path is not None else index_path()
+    marker = read_dirty_marker(db)
+    if not marker:
+        return None
+    paths = marker.get("paths") or []
+    try:
+        emb = embedder if embedder is not None else _default_embedder()
+        if paths:
+            result = update_index_files(vault_root, paths, db_path=db, embedder=emb, today=today)
+        else:
+            result = rebuild_index(vault_root, db_path=db, embedder=emb, today=today)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        mark_dirty(db, paths, error)
+        raise ValueError(
+            f"索引处于 dirty（上次写入后增量更新失败）且自动刷新仍失败：{error}；"
+            "请修复后调用 POST /index/rebuild"
+        ) from exc
+    clear_dirty_marker(db)
+    payload = result.as_dict()
+    payload["refreshed"] = True
+    payload["paths"] = paths
+    return payload

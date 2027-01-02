@@ -209,6 +209,16 @@ def cmd_approve(args) -> int:
     task = approve_ingest(args.task_id)
     approval = task.get("approval") or {}
     print(f"已确认入库：{task.get('id')} → {approval.get('written_path') or '—'}（仅沙盒副本）")
+    sync = (approval.get("feed") or {}).get("index_sync") or {}
+    if sync.get("status") == "updated":
+        print(
+            f"索引：已增量同步（{sync.get('rebuilt_files')} 个文件 / "
+            f"{sync.get('rebuilt_chunks')} 个 chunk）"
+        )
+    elif sync.get("status") == "dirty":
+        print(f"索引：增量同步失败已标记 dirty（检索前会自动重试）：{sync.get('error') or '—'}")
+    elif sync.get("status") == "skipped":
+        print(f"索引：未同步（{sync.get('detail') or '索引尚未建立'}）")
     return 0
 
 

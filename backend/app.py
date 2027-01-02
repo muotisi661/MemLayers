@@ -30,7 +30,14 @@ from pydantic import BaseModel, Field, field_validator
 from . import __version__, embedding, ingest
 from .answer import answer_question
 from .dream import build_plan, plan_to_dict, snippet_after
-from .indexer import index_path, rebuild_index
+from .indexer import (
+    clear_dirty_marker,
+    index_path,
+    mark_dirty,
+    rebuild_index,
+    refresh_if_dirty,
+    sync_index_paths,
+)
 from .parser import Layer, MemoryEntry, parse_vault
 from .rules import KERNEL_PATH, Decision, classify
 from .sandbox import SandboxError, ensure_sandbox, reset_sandbox, source_dir
@@ -430,6 +437,35 @@ class FeedRequest(BaseModel):
     apply: bool = Field(default=False, description="为真时才写入沙盒；默认只判定不落盘")
 
 
+def _sync_index_after_write(vault: Path, paths: list[str]) -> dict:
+    """写后增量同步索引：失败不回滚写入，标记 dirty 并在返回体给出明确原因。"""
+    db = index_path()
+    try:
+        return sync_index_paths(vault, paths, db_path=db)
+    except Exception as exc:  # 极端兜底：索引层任何异常都不能让写请求失败
+        error = f"{type(exc).__name__}: {exc}"
+        try:
+            mark_dirty(db, paths, error)
+        except Exception:
+            pass
+        return {
+            "paths": list(paths),
+            "status": "dirty",
+            "error": error,
+            "detail": "写入已保留；索引已标记 dirty，下次检索前会自动重试增量刷新",
+        }
+
+
+def _index_sync_warnings(sync: dict | None) -> list[str]:
+    """索引同步失败时追加到 warnings 的中文明示（成功/跳过不插话）。"""
+    if not sync or sync.get("status") != "dirty":
+        return []
+    return [
+        "索引增量更新失败，写入已保留并标记 dirty，检索前会自动重试："
+        f"{sync.get('error') or '未知错误'}"
+    ]
+
+
 def run_feed(content: str, title: str | None = None, apply: bool = False) -> dict:
     """投喂核心（REST POST /feed 与 MCP feed_memory 共用）：判定 + 可选写沙盒。
 
@@ -479,6 +515,9 @@ def run_feed(content: str, title: str | None = None, apply: bool = False) -> dic
             else:
                 result["written_path"] = _write_new_entry(sandbox, decision, content, title)
             result["applied"] = True
+            sync = _sync_index_after_write(sandbox, [result["written_path"]])
+            result["index_sync"] = sync
+            result["warnings"].extend(_index_sync_warnings(sync))
 
         return result
 
@@ -602,6 +641,10 @@ def run_dream_apply(ids: list[str] | None = None, expected: str | None = None) -
             if changed_files
             else "未发现可应用的冲突改写"
         )
+        if changed_files:
+            sync = _sync_index_after_write(sandbox, [c["path"] for c in changed_files])
+            preview["index_sync"] = sync
+            preview["warnings"] = list(preview.get("warnings") or []) + _index_sync_warnings(sync)
         return preview
 
 
@@ -621,14 +664,16 @@ def post_index_rebuild() -> dict:
     按文件 hash 增量，只重算变更篇；模型/维度变化自动全量重建。
     """
     vault = get_vault_dir()
+    db = index_path()
     try:
         result = rebuild_index(
             vault,
-            db_path=index_path(),
+            db_path=db,
             embedder=embedding.make_embedder(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    clear_dirty_marker(db)
     return result.as_dict()
 
 
@@ -643,6 +688,7 @@ def run_search(q: str, k: int = 5, mode: str = "hybrid") -> dict:
     db = index_path()
     if not db.is_file():
         raise ValueError("索引尚未建立，请先 POST /index/rebuild")
+    refresh_if_dirty(get_vault_dir(), db_path=db)
     embedder = None if mode == "keyword" else embedding.make_embedder()
     try:
         return search_index(db, q, k=k, mode=mode, embedder=embedder)
@@ -682,6 +728,7 @@ def run_ask(q: str, k: int = 5) -> dict:
     db = index_path()
     if not db.is_file():
         raise ValueError("索引尚未建立，请先 POST /index/rebuild")
+    refresh_if_dirty(get_vault_dir(), db_path=db)
     try:
         return answer_question(db, query, k=k, embedder=embedding.make_embedder())
     except (FileNotFoundError, ValueError) as exc:

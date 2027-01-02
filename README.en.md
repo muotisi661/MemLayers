@@ -4,7 +4,7 @@
 
 **A personal AI agent system with layered memory governance — local-model driven, runs offline, open source.**
 
-**v0.5.0** · 324 tests green · MIT
+**v0.5.0** · 334 tests green · MIT
 
 [Project page](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [Changelog](CHANGELOG.md) · [Evaluation log](docs/eval-log.md)
 
@@ -17,7 +17,7 @@ stored in layers, given an expiry horizon, re-verified once it goes stale, and r
 |---|---|
 | **Four-layer memory visualization** | Four glass panels for L0 KERNEL / L1 VAULT / L2 INDEX / L3 ARCHIVE, dual L0 quota bars, a freshness decay timeline, dream-merge diffs, and feed classification; a single-page frontend with no build step and no external CDN, so it opens offline |
 | **Freshness-aware retrieval and Q&A** | BM25 + vector hybrid retrieval (RRF k=30), freshness decay, single-value conflicts (port / version / date / price / host) and semantic conflict flags, coverage-based refusal; `/ask` answers with citations and falls back to quote mode when no LLM is configured |
-| **MCP: read-only by default, writes opt-in** | Built on the official Python SDK over stdio for Claude Code / Cursor: five read-only tools plus three read-only resources by default; the five write tools are registered only when `MEMLAYERS_MCP_WRITE=1` (ten tools total), and they write to the sandbox copy only |
+| **MCP: read-only by default, writes opt-in** | Built on the official Python SDK over stdio for Claude Code / Cursor: five read-only tools plus three read-only resources by default; the six write tools are registered only when `MEMLAYERS_MCP_WRITE=1` (eleven tools total), and they write to the sandbox copy only |
 | **Review before ingest** | Text, web pages and audio/video (yt-dlp + faster-whisper local transcription) land as `pending` review cards first; nothing reaches the sandbox until a human approves it; failed tasks are kept with an error code and a fallback hint |
 
 ## Screenshots
@@ -174,16 +174,20 @@ When `MEMLAYERS_TOKEN` is set, every route below except `/health` requires `Auth
 | `POST /ingest` | Create an ingest task (one of `url` / `text` / `media_file`; text/web returns `pending` synchronously; audio/video runs on a background thread and immediately returns `running` + `current_stage`; nothing is written by default) |
 | `GET /ingest?status=pending` | Task list (`running`/`pending`/`approved`/`discarded`/`failed`; `running` carries `current_stage`/`elapsed_ms`) |
 | `GET /ingest/{id}` | Task detail / progress poll (`running`: `current_stage`/`stages`/`elapsed_ms`; done: `draft` + `precheck`; failed: `error` with fallback hint) |
-| `POST /ingest/{id}/approve` | Approve: runs `run_feed` into the sandbox under the write lock and returns a receipt |
+| `POST /ingest/{id}/approve` | Approve: runs `run_feed` into the sandbox under the write lock, then auto-syncs the affected file into the search index, and returns a receipt |
 | `POST /ingest/{id}/discard` | Discard a pending task (nothing is written to memory) |
-| `POST /feed` | Feed classification (rule engine v1; writes to the sandbox only with `apply=true`) |
+| `POST /feed` | Feed classification (rule engine v1; writes to the sandbox only with `apply=true`, then auto-syncs the search index and returns `index_sync`) |
 | `POST /dream/preview` | Merge preview (conflict-rewrite diff, nothing written) |
-| `POST /dream/apply` | Apply a merge to the sandbox copy (optionally with an `expected` fingerprint to guard against drift) |
+| `POST /dream/apply` | Apply a merge to the sandbox copy (optionally with an `expected` fingerprint to guard against drift; auto-syncs the search index after rewriting) |
 | `GET /sandbox` | Sandbox status |
 | `POST /sandbox/reset` | Clear the sandbox and re-copy it from the source |
-| `POST /index/rebuild` | Incremental index rebuild (recomputes only changed files by hash; returns chunk count, duration, model name, dimension, skipped count) |
-| `GET /search?q=&k=&mode=` | Three retrieval modes (`hybrid`/`vector`/`keyword`; RRF k=30, stale 0.85, conflict flags, `low_confidence`) |
-| `POST /ask` | QA backend (uses hybrid retrieval internally; returns `answer`/`citations`/`conflict`/`low_confidence`/`mode`; falls back to extractive mode when the LLM is unset or fails) |
+| `POST /index/rebuild` | Incremental index rebuild (recomputes only changed files by hash; returns chunk count, duration, model name, dimension, skipped count; clears the dirty marker on success) |
+| `GET /search?q=&k=&mode=` | Three retrieval modes (`hybrid`/`vector`/`keyword`; RRF k=30, stale 0.85, conflict flags, `low_confidence`; auto-refreshes the index first if it is dirty) |
+| `POST /ask` | QA backend (uses hybrid retrieval internally; returns `answer`/`citations`/`conflict`/`low_confidence`/`mode`; falls back to extractive mode when the LLM is unset or fails; auto-refreshes the index first if it is dirty) |
+
+### Post-write incremental index sync (optimization stage 4+5)
+
+After any write path (`POST /feed`, `POST /dream/apply`, `POST /ingest/{id}/approve`, MCP `feed_memory` / `dream_apply`, CLI `approve`) completes, the affected files are incrementally re-indexed: only those entries' chunks, vectors and semantic profiles (`semantic_profiles`) are recomputed while everything else is left untouched, so new content is searchable without calling `POST /index/rebuild` again. Responses gain an `index_sync` field: `status=updated` carries the incremental result (`rebuilt_files`/`rebuilt_chunks`/`changed_paths` …); when no index exists yet it is `status=skipped` (no full build is triggered as a side effect — call `POST /index/rebuild` once). If the incremental update fails, **the write is not rolled back**: `status=dirty` plus an explicit `error`, a matching `warnings` entry, and the affected paths are recorded in an `<index>.dirty` marker next to the index file. Every subsequent `/search` / `/ask` (including MCP `search_memories` / `ask_memory`) auto-refreshes the marked paths before querying and clears the marker on success; if the refresh still fails the query returns an explicit error and keeps the marker until the cause is fixed or a manual `POST /index/rebuild` succeeds.
 
 ### Retrieval and QA definitions
 
@@ -236,9 +240,9 @@ Configuration reuses the existing environment variables — there is no separate
 | `memlayers://freshness` | static | Freshness report computed for **today**: `verified`/`age_days`/`freshness` per entry plus summary counts; freshness state is never persisted. Same as the `freshness_report` tool and `GET /freshness` |
 | `memlayers://memory/{+id}` | template | Read one entry by id (path relative to the vault; slashes may be written directly, e.g. `memlayers://memory/memory/facts/local-model-port.md`, and `%2F` encoding is also accepted): `id`/`title`/`tags`/`verified`/`freshness`/`content`/`path`/`warnings`, `freshness` computed for today; explicit error if missing. Same as the `get_memory` tool and `GET /memories/{id}` |
 
-### Write tools (off by default; `MEMLAYERS_MCP_WRITE=1` brings the total to ten tools)
+### Write tools (off by default; `MEMLAYERS_MCP_WRITE=1` brings the total to eleven tools)
 
-When unset or anything other than `1` (`0`, `true` etc. all count as off), `tools/list` still returns only the five read-only tools. Only `MEMLAYERS_MCP_WRITE=1` registers five more, **ten in total = five read-only + five write**:
+When unset or anything other than `1` (`0`, `true` etc. all count as off), `tools/list` still returns only the five read-only tools. Only `MEMLAYERS_MCP_WRITE=1` registers six more, **eleven in total = five read-only + six write**:
 
 ```json
 "env": { "MEMLAYERS_MCP_WRITE": "1" }
@@ -251,6 +255,7 @@ When unset or anything other than `1` (`0`, `true` etc. all count as off), `tool
 | `dream_apply` | `expected` (str, optional but **you should pass it**: the `fingerprint` from `dream_preview`); `ids` (list[str], optional; keep consistent with the preview) | Applies a dream merge (same lock, same re-check, field-for-field identical to `POST /dream/apply`): re-runs conflict detection inside the write lock and compares `expected`; on a fingerprint mismatch (conflict appeared/disappeared after preview, target file edited) it refuses and **changes nothing** (the REST `409`), and you must preview again before applying. On a match it rewrites the target entry (old sentence rewritten in place + `verified` updated) and writes the **sandbox copy only**. Omitting `expected` applies against the current state (legacy path, not recommended) |
 | `ingest_url` | `url` (str, required, `http/https`) | Creates an ingest task (thin wrapper over `POST /ingest`, **nothing written to the vault**): web pages run fetch/refine (LLM or extractive fallback)/precheck (similarity/conflict flagged only) synchronously → `status=pending`; audio/video links run asynchronously and **immediately return the task id, `status=running` and a `poll` hint** (`status_url`/`interval_ms`/`hint`); poll `GET /ingest/{id}` for progress until `pending` or `failed`. Tasks and candidates live under `.sandbox/ingest/`. Fetch failures return a Chinese error with `stage`/`code`/`hint`. **Creates tasks only; no approve/discard** |
 | `list_pending` | none | Summary list of tasks awaiting review, same fields as `GET /ingest?status=pending` (`id`/`status`/`title`/`mode`/`suggested_layer`/`similar_count`/`conflict_count`/`duration_ms` …). Read-only; **no approve/discard** |
+| `rebuild_index` | none | Manual incremental index rebuild/refresh (thin wrapper over `POST /index/rebuild`, same fields as REST): recomputes chunks, vectors and semantic profiles only for changed/new files by sha256, or does a full rebuild when the index is missing or the model/dimension changed; touches only the index file, never rewrites notes, and clears the dirty marker on success. Writes already sync automatically; use this when sandbox notes were edited externally, or as the fallback when a write receipt reports `index_sync.status=dirty` and the pre-search auto-refresh still fails |
 
 Recommended flow (reconcile the fingerprint so you never blind-write after the state has moved):
 
@@ -266,7 +271,7 @@ Recommended flow (reconcile the fingerprint so you never blind-write after the s
 
 ### Risks and boundaries
 
-- **Write tools are an explicit opt-in**: five read-only tools by default, so there is no accidental write. Once enabled, the client can feed and merge on its own (sandbox copy only; the source vault is always read-only), and there is no `/sandbox/reset` tool — deleting or rewriting the whole vault still takes a human using REST.
+- **Write tools are an explicit opt-in**: five read-only tools by default, so there is no accidental write. Once enabled, the client can feed and merge on its own (sandbox copy only; the source vault is always read-only), and there is no `/sandbox/reset` tool — deleting or rewriting the whole vault still takes a human using REST. `feed_memory` / `dream_apply` auto-sync the search index after a successful write (returning `index_sync`; a failure never rolls back the write and instead marks the index dirty for pre-search auto-refresh), and the tool descriptions say so; `rebuild_index` only touches the index and is a manual fallback.
 - **Approval never moves into MCP**: `ingest_url` only creates tasks (media links async, returning the task id and a `poll` hint) and `list_pending` only reads pending summaries (never `running`); neither **exposes approve/discard**. Whether something enters memory must be confirmed by a human in the web panel, via REST `POST /ingest/{id}/approve`, or in the CLI (stated in both the tool descriptions and the server instructions).
 - **One lock for every write path**: `feed_memory`, `dream_apply`, `ingest_url`, REST and the CLI share the in-process re-entrant lock plus the cross-process file lock on the sandbox directory in `backend/write_lock.py` (default `.sandbox/.memlayers-write.lock`, Windows `msvcrt.locking` / POSIX `fcntl.flock`). Waiting longer than `MEMLAYERS_LOCK_TIMEOUT` (default 10 s) returns an explicit error (REST 503 / MCP ToolError / CLI exit code 1) instead of hanging.
 
@@ -305,7 +310,7 @@ Leaving `env` empty uses the bundled `sample-vault/`. **Pointing at a real vault
 "env": { "MEMLAYERS_VAULT": "<absolute path to your real vault>" }
 ```
 
-> Note: by default MCP exposes only read-only tools (`MEMLAYERS_MCP_WRITE=1` adds the five write tools, and they write the sandbox copy only). Before pointing at a real vault, make sure no other process writes to that directory; pointing `MEMLAYERS_INDEX_PATH` at a separate index file keeps it apart from the demo index. With write tools enabled, point `MEMLAYERS_SANDBOX_DIR` at the sandbox copy of the real vault — the source vault is never rewritten.
+> Note: by default MCP exposes only read-only tools (`MEMLAYERS_MCP_WRITE=1` adds the six write tools, and they write the sandbox copy only). Before pointing at a real vault, make sure no other process writes to that directory; pointing `MEMLAYERS_INDEX_PATH` at a separate index file keeps it apart from the demo index. With write tools enabled, point `MEMLAYERS_SANDBOX_DIR` at the sandbox copy of the real vault — the source vault is never rewritten.
 
 ### Cursor configuration
 
@@ -467,7 +472,7 @@ Opening `http://127.0.0.1:8000` shows, from top to bottom:
 | `MEMLAYERS_LLM_MODEL` | unset (extractive fallback) | LLM model name for Q&A and ingest |
 | `MEMLAYERS_LLM_API_KEY` | unset (no auth header) | Optional; when set, calls the LLM with `Authorization: Bearer <key>` |
 | `MEMLAYERS_LLM_TIMEOUT` | `60` | Optional; LLM request timeout in seconds |
-| `MEMLAYERS_MCP_WRITE` | unset (off) | Only `1` registers the five MCP write tools (ten tools total) |
+| `MEMLAYERS_MCP_WRITE` | unset (off) | Only `1` registers the six MCP write tools (eleven tools total) |
 | `MEMLAYERS_LOCK_TIMEOUT` | `10` | Cross-process write lock wait in seconds (a timeout returns an explicit error, never hangs) |
 | `MEMLAYERS_LOCK_FILE` | `.sandbox/.memlayers-write.lock` | Cross-process write lock file (sibling of the sandbox directory so reset does not remove it) |
 
@@ -513,13 +518,14 @@ Roadmap:
 - **Phase 1 · Memory layer visualization** (done): four-layer flow, freshness decay timeline, dream-merge diff, feed classification interaction — consolidated into a single-page frontend (static hosting + four glass panels + timeline filtering + the feed loop + a dream demo)
 - **Phase 2 · Local RAG Q&A** (done): chunking and indexing + hybrid retrieval (RRF k=30) + freshness decay + single-value and semantic conflict flags + conflict-pair supplementation + coverage-based refusal + `/ask` and the frontend Q&A area + public eval set v1.1 (hybrid/vector Recall@5 0.9444, conflict 1.0, refusal 1.0) + 20-question private-set aggregate evaluation on a real vault
 - **Phase 3 · Content ingest pipeline** (done): text/web/audio-video (yt-dlp + faster-whisper) → refine (LLM / extractive fallback) → precheck (similarity/conflict flagged only) → `pending` review → human approve; three entry points: the frontend review area, the CLI, and MCP (create tasks and list review items only)
-- **Candidates for the next phase** (unscheduled): raising citation accuracy; post-write index sync; a larger real-vault evaluation and a threshold review
+- **Candidates for the next phase** (unscheduled): raising citation accuracy; a larger real-vault evaluation and a threshold review
 
 Known limitations:
 
 - **Douyin links need cookies**: feeding a link directly is often stopped by a cookie wall (`cookies_required`). MemLayers does not grab cookies, log in automatically, or fight anti-bot measures — use the fallback path and feed manually (`text` or `media_file`).
 - **ASR on CPU runs at about 1× realtime**: local faster-whisper `large-v3` defaults to CPU `int8` (it does not fit in 6 GB of VRAM), so long audio still takes time (measured: 235 s of audio ≈ 227.7 s); media tasks now run asynchronously (`execution=async`) with `POST` returning `running` immediately and progress via `GET /ingest/{id}`, while text/web stay synchronous.
 - **Approve is not exposed to MCP**: MCP has only `ingest_url` / `list_pending`; approval must be confirmed by a human in the web panel, via REST, or in the CLI; media tasks run on a background thread and a process restart marks leftover `running` tasks `failed` (`interrupted`) instead of resuming them.
+- **Post-write index sync requires an existing index**: `feed` / `dream_apply` / `approve` only sync incrementally when an index already exists (`index_sync.status=skipped` means the index has not been built; no full build is triggered, call `POST /index/rebuild` or MCP `rebuild_index`); an incremental failure never rolls back the write, marks the index dirty (`<index>.dirty`) and retries before the next search, returning an explicit error and keeping the marker if that retry also fails.
 - **Semantic profiles are precomputed into the index**: each entry's semantic profile (topic words / named keys / positive and negative clauses) is written to the `semantic_profiles` table during incremental indexing, and queries compare against the table instead of scanning entry text; on the private vault (53 entries / 927 chunks) p50 drops from 50.24 / 63.79 / 65.23 ms to 18.27 / 24.21 / 23.67 ms (keyword / hybrid / vector), while the public sample vault sits at 4.56 / 9.79 / 9.52 ms. Old indexes without profiles compute on the fly without error, and the next incremental rebuild backfills them without recomputing embeddings.
 - **Semantic conflict detection prefers misses to false positives**: it only accepts the same topic (topic-word overlap ≥4) + the same named key + opposite polarity + the opposing clause mentioning the other side's title topic words; archive / session / snapshot / profile / index / changelog notes are never conflict sources; multiple values of the same type, same-direction statements and passing mentions are not flagged (0 false positives on synthetic negatives; on the private 53 entries the 2 pairs detected were both expected conflict pairs).
 - **Private-set refusals are not force-tuned**: keyword / vector private refusal rates remain 0.75 (one miss each); catching them would drag down the public-set metrics, so the coverage threshold 0.65 and the vector distance 0.558 stay as they are; the hybrid threshold moving 0.054 → 0.048 only rescues 2 private answerable questions that were wrongly refused (the public refusal rate stays 1.0).

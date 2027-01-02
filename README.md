@@ -6,7 +6,7 @@
 
 A personal AI agent system with layered memory governance — local-model driven, open source.
 
-**v0.5.0** · 324 项测试全绿 · MIT
+**v0.5.0** · 334 项测试全绿 · MIT
 
 [项目主页](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [更新日志](CHANGELOG.md) · [评估日志](docs/eval-log.md)
 
@@ -19,7 +19,7 @@ A personal AI agent system with layered memory governance — local-model driven
 |---|---|
 | **四层记忆可视化** | L0 KERNEL / L1 VAULT / L2 INDEX / L3 ARCHIVE 四层玻璃板、L0 双配额条、保鲜衰减时间轴、dream 归并 diff、投喂判定；单页前端无构建、无外部 CDN，离线可开 |
 | **保鲜感知检索与问答** | BM25 + 向量混合检索（RRF k=30）、保鲜降权、单值冲突（端口/版本/日期/价格/主机）与语义冲突标注、覆盖率拒答；`/ask` 带引用回答，未配置 LLM 时摘录式降级 |
-| **MCP 只读 + 写开关** | 官方 Python SDK、stdio 接入 Claude Code / Cursor：默认五件只读工具 + 三类只读资源；`MEMLAYERS_MCP_WRITE=1` 才注册五件写工具（合计十件），只写沙盒副本 |
+| **MCP 只读 + 写开关** | 官方 Python SDK、stdio 接入 Claude Code / Cursor：默认五件只读工具 + 三类只读资源；`MEMLAYERS_MCP_WRITE=1` 才注册六件写工具（合计十一件），只写沙盒副本 |
 | **摄入先审后入** | 文本 / 网页 / 音视频（yt-dlp + faster-whisper 本地转录）先落 `pending` 待审卡片，人工确认才落沙盒；失败任务留档并带错误码与降级提示 |
 
 ## 界面截图
@@ -174,16 +174,20 @@ curl -X POST http://127.0.0.1:8000/ask \
 | `POST /ingest` | 摄入建任务（`url`/`text`/`media_file` 三选一；文本/网页档同步返回 `pending`，音视频档后台线程异步执行立即返回 `running` + `current_stage`，默认不落盘） |
 | `GET /ingest?status=pending` | 任务列表（`running`/`pending`/`approved`/`discarded`/`failed`；`running` 带 `current_stage`/`elapsed_ms`） |
 | `GET /ingest/{id}` | 任务详情/进度轮询（`running` 看 `current_stage`/`stages`/`elapsed_ms`；完成后 `draft` + `precheck`；失败 `error` 带降级提示） |
-| `POST /ingest/{id}/approve` | 审核通过：写锁内走 `run_feed` 落沙盒，返回回执 |
+| `POST /ingest/{id}/approve` | 审核通过：写锁内走 `run_feed` 落沙盒，落盘成功后自动对受影响文件增量同步检索索引，返回回执 |
 | `POST /ingest/{id}/discard` | 丢弃待审任务（不写记忆库） |
-| `POST /feed` | 投喂判定（规则引擎 v1，`apply=true` 才写入沙盒） |
+| `POST /feed` | 投喂判定（规则引擎 v1，`apply=true` 才写入沙盒；写入成功后自动增量同步检索索引，返回 `index_sync`） |
 | `POST /dream/preview` | 归并预览（冲突改写 diff，不落盘） |
-| `POST /dream/apply` | 应用归并到沙盒副本（可带 `expected` 指纹防状态漂移） |
+| `POST /dream/apply` | 应用归并到沙盒副本（可带 `expected` 指纹防状态漂移；改写成功后自动增量同步检索索引） |
 | `GET /sandbox` | 沙盒状态 |
 | `POST /sandbox/reset` | 清空沙盒并从源重新复制 |
-| `POST /index/rebuild` | 检索索引增量重建（按文件 hash 只重算变更篇；返回 chunk 数、耗时、模型名、维度、跳过数） |
-| `GET /search?q=&k=&mode=` | 三模式检索（`hybrid`/`vector`/`keyword`；RRF k=30、stale 0.85、冲突标注、`low_confidence`） |
-| `POST /ask` | 问答后端（内部走 hybrid 检索；返回 `answer`/`citations`/`conflict`/`low_confidence`/`mode`；LLM 未配置或失败时摘录式降级） |
+| `POST /index/rebuild` | 检索索引增量重建（按文件 hash 只重算变更篇；返回 chunk 数、耗时、模型名、维度、跳过数；成功后清除 dirty 标记） |
+| `GET /search?q=&k=&mode=` | 三模式检索（`hybrid`/`vector`/`keyword`；RRF k=30、stale 0.85、冲突标注、`low_confidence`；检索前若索引 dirty 会先自动增量刷新） |
+| `POST /ask` | 问答后端（内部走 hybrid 检索；返回 `answer`/`citations`/`conflict`/`low_confidence`/`mode`；LLM 未配置或失败时摘录式降级；检索前若索引 dirty 会先自动增量刷新） |
+
+### 写后索引自动增量同步（优化段4+5）
+
+写路径（`POST /feed`、`POST /dream/apply`、`POST /ingest/{id}/approve`，以及 MCP 的 `feed_memory` / `dream_apply`、CLI 的 `approve`）完成后自动对受影响文件做**单文件增量索引更新**：只重解析并重算这几篇的 chunk、向量与语义画像（`semantic_profiles`），其余文件不动，无需再手动 `POST /index/rebuild` 就能检索到新内容。返回体新增 `index_sync` 字段：`status=updated` 时带 `rebuilt_files`/`rebuilt_chunks`/`changed_paths` 等增量结果；索引尚未建立时 `status=skipped`（不顺手全量建库，仍需手动 `POST /index/rebuild`）。增量失败**不回滚写入**：`status=dirty` + 明确 `error`，`warnings` 同步提示，并把受影响路径写入索引同级 `<index>.dirty` 标记文件；之后每次 `/search`、`/ask`（含 MCP `search_memories` / `ask_memory`）检索前检测到 dirty 会先按标记路径自动刷新，成功即清除标记，刷新仍失败则返回明确错误并保留标记，直到修复后重试或手动 `POST /index/rebuild`（成功会清除标记）。
 
 ### 检索与问答口径
 
@@ -236,9 +240,9 @@ python -m backend.mcp_server
 | `memlayers://freshness` | 静态 | 时间轴保鲜报告：按**当前日期现算**每条记忆的 `verified`/`age_days`/`freshness` 与汇总计数，保鲜状态不落盘。与 `freshness_report` 工具、`GET /freshness` 一致 |
 | `memlayers://memory/{+id}` | 模板 | 按 id（相对 vault 的路径，可直接写斜杠如 `memlayers://memory/memory/facts/local-model-port.md`，也支持 `%2F` URL 编码）读单条详情：`id`/`title`/`tags`/`verified`/`freshness`/`content`/`path`/`warnings`，`freshness` 按当前日期现算；不存在返回明确错误。与 `get_memory` 工具、`GET /memories/{id}` 一致 |
 
-### 写工具（默认关闭；`MEMLAYERS_MCP_WRITE=1` 时工具共十件）
+### 写工具（默认关闭；`MEMLAYERS_MCP_WRITE=1` 时工具共十一件）
 
-未设或不为 `1`（`0`、`true` 等都算关）时 `tools/list` 仍只有五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册五件写工具，**合计十件 = 只读五件 + 写工具五件**：
+未设或不为 `1`（`0`、`true` 等都算关）时 `tools/list` 仍只有五件只读工具；只有 `MEMLAYERS_MCP_WRITE=1` 才额外注册六件写工具，**合计十一件 = 只读五件 + 写工具六件**：
 
 ```json
 "env": { "MEMLAYERS_MCP_WRITE": "1" }
@@ -251,6 +255,7 @@ python -m backend.mcp_server
 | `dream_apply` | `expected`（str，可选，但**应当传**：`dream_preview` 返回的 `fingerprint`）；`ids`（list[str]，可选；与预览时保持一致） | dream 归并应用（与 `POST /dream/apply` 同锁同重检、逐字段一致）：在写锁内重跑冲突检测并比对 `expected`，指纹不符（预览后冲突消失/新增、目标文件被改）报错拒绝且**零改写**（对应 REST 的 `409`），需重新预览后再应用；命中才改写目标条目（原句改写 + `verified` 更新），**只写沙盒副本**。省略 `expected` 时按当前最新方案应用（兼容路径，不推荐） |
 | `ingest_url` | `url`（str，必填，`http/https` 链接） | 摄入建任务（薄封装 `POST /ingest`，**不写入记忆库**）：网页链接同步完成抓取/提炼（LLM 或摘录式降级）/预检（相似/冲突只标注）→ `status=pending`；音视频链接改为后台异步执行，**立即返回任务 id、`status=running` 与 `poll` 轮询提示**（`status_url`/`interval_ms`/`hint`），轮询 `GET /ingest/{id}` 看进度、完成变 `pending` 或 `failed`。任务与候选存 `.sandbox/ingest/`。抓取失败返回中文错误（含 `stage`/`code`/`hint`）。**只建任务，不提供 approve/discard** |
 | `list_pending` | 无 | 待审任务摘要列表，与 `GET /ingest?status=pending` 同字段（`id`/`status`/`title`/`mode`/`suggested_layer`/`similar_count`/`conflict_count`/`duration_ms` 等）。只读；**不提供 approve/discard** |
+| `rebuild_index` | 无 | 手动增量重建/刷新检索索引（薄封装 `POST /index/rebuild`，与 REST 同字段）：按文件 sha256 只重算变更/新增篇的 chunk、向量与语义画像，索引缺失或模型/维度变化时全量重建；只操作索引文件、不改写笔记，成功后清除 dirty 标记。正常写入已自动增量同步，本工具用于外部直接改沙盒笔记、或写入回执 `index_sync.status=dirty` 且检索前自动刷新仍失败时的兜底 |
 
 推荐流程（带指纹对账，避免预览后状态已变导致盲改）：
 
@@ -266,7 +271,7 @@ python -m backend.mcp_server
 
 ### 风险与边界
 
-- **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂与归并（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 工具，删改全库仍需人工走 REST。
+- **写工具是显式 opt-in**：默认五件只读，不存在误写；开启后客户端可自主投喂与归并（只落沙盒副本，源 vault 永远只读），不提供 `/sandbox/reset` 工具，删改全库仍需人工走 REST。`feed_memory` / `dream_apply` 写入成功后自动增量同步检索索引（返回 `index_sync`，失败不回滚写入、标记 dirty 并在下次检索前自动重试），工具描述已写明；`rebuild_index` 只操作索引不改笔记，仅作手动兜底。
 - **批准权不交给 MCP**：`ingest_url` 只建任务（媒体链接异步，返回任务 id 与 `poll` 轮询提示）、`list_pending` 只读待审摘要（不含 `running`），二者都**不暴露 approve/discard**——是否入库必须由人在网页面板、REST `POST /ingest/{id}/approve` 或 CLI 里确认（工具描述与 server instructions 已写明）。
 - **写路径共用一把锁**：`feed_memory`、`dream_apply`、`ingest_url` 与 REST/CLI 共用 `backend/write_lock.py` 的进程内可重入锁 + 沙盒目录跨进程文件锁（默认 `.sandbox/.memlayers-write.lock`，Windows `msvcrt.locking` / POSIX `fcntl.flock`）。等待超过 `MEMLAYERS_LOCK_TIMEOUT`（默认 10 秒）返回明确中文错误（REST 503 / MCP ToolError / CLI 退出码 1），不死等。
 
@@ -305,7 +310,7 @@ python -m backend.mcp_server
 "env": { "MEMLAYERS_VAULT": "<你的真实 vault 绝对路径>" }
 ```
 
-> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多五件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。开启写工具后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
+> 提醒：MCP 侧默认只有只读工具（`MEMLAYERS_MCP_WRITE=1` 才多六件写工具，且只写沙盒副本）；指向真实库前请确认该目录无其它写入方，用 `MEMLAYERS_INDEX_PATH` 指向独立索引文件可避免与演示索引混用。开启写工具后用 `MEMLAYERS_SANDBOX_DIR` 指向真实库的沙盒副本，源 vault 不会被改写。
 
 ### Cursor 配置
 
@@ -467,7 +472,7 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 | `MEMLAYERS_LLM_MODEL` | 未设（摘录式降级） | 问答/摄入 LLM 模型名 |
 | `MEMLAYERS_LLM_API_KEY` | 未设（不发鉴权头） | 可选；设置后以 `Authorization: Bearer <key>` 调用 LLM |
 | `MEMLAYERS_LLM_TIMEOUT` | `60` | 可选；LLM 请求超时秒数 |
-| `MEMLAYERS_MCP_WRITE` | 未设（关闭） | 仅 `1` 时注册五件 MCP 写工具（工具共十件） |
+| `MEMLAYERS_MCP_WRITE` | 未设（关闭） | 仅 `1` 时注册六件 MCP 写工具（工具共十一件） |
 | `MEMLAYERS_LOCK_TIMEOUT` | `10` | 跨进程写锁等待超时秒数（超时返回明确错误，不死等） |
 | `MEMLAYERS_LOCK_FILE` | `.sandbox/.memlayers-write.lock` | 跨进程写锁文件（默认沙盒目录同级，reset 不误删） |
 
@@ -513,13 +518,14 @@ curl -X POST http://127.0.0.1:8000/sandbox/reset
 - **第一期 · 记忆层可视化**（已完成）：四层流转、保鲜衰减时间轴、dream 归并 diff、投喂判定交互 —— 单页前端收口（静态托管 + 四层玻璃板 + 时间轴筛选 + 投喂闭环 + dream 演示）
 - **第二期 · 本地 RAG 问答**（已完成）：切分索引 + 混合检索（RRF k=30）+ 保鲜降权 + 单值与语义冲突标注 + 冲突对补入 + 覆盖率拒答 + `/ask` 问答与前端问答区 + 公开评估集 v1.1（hybrid/vector Recall@5 0.9444、冲突 1.0、拒答 1.0）+ 真实库私有集 20 题聚合评估
 - **第三期 · 内容摄入流水线**（已完成）：文本/网页/音视频（yt-dlp + faster-whisper）→ 提炼（LLM / 摘录式降级）→ 预检（相似/冲突只标注）→ `pending` 待审 → 人工 approve；前端待审区、CLI、MCP（仅建任务与看待审）三处入口
-- **下一阶段候选**（未排期）：引用正确率提升；写后索引同步；扩充真实库评估与阈值复核
+- **下一阶段候选**（未排期）：引用正确率提升；扩充真实库评估与阈值复核
 
 已知限制：
 
 - **抖音链接需 Cookie**：链接直投常被 Cookie 墙拦下（`cookies_required`），不抓 cookie、不自动登录、不做反爬对抗，请走降级路径手动投喂（`text` 或 `media_file`）。
 - **ASR CPU 约 1× 实时**：本地 faster-whisper `large-v3` 默认 CPU `int8`（6GB 显存放不下），长音频仍耗时长（实测 235s 音频 ≈ 227.7s）；媒体档已改后台异步（`execution=async`），POST 立即返回 `running`，轮询 `GET /ingest/{id}` 看阶段进度；文本/网页档仍同步。
 - **approve 不暴露给 MCP**：MCP 只有 `ingest_url` / `list_pending`，批准入库必须由人在网页面板、REST 或 CLI 确认；媒体任务在后台线程执行，进程重启会把遗留 `running` 任务标 `failed`（`interrupted`），不会自动续跑。
+- **写后索引同步以已有索引为前提**：`feed` / `dream_apply` / `approve` 只在索引已存在时增量同步（`index_sync.status=skipped` 表示索引尚未建立，不会自动全量建库，仍需手动 `POST /index/rebuild` 或 MCP `rebuild_index`）；增量失败写入不回滚，索引标记为 dirty（`<index>.dirty`）并在下次检索前自动重试，若自动刷新仍失败会明确报错并保留标记。
 - **语义画像已预计算进索引**：条目语义画像（主题词 / 具名键 / 正负从句）随增量建索引落库 `semantic_profiles` 表，查询直接读库比对，不再扫描条目正文；私有库（53 条 / 927 chunk）p50 由 50.24 / 63.79 / 65.23 ms 降到 18.27 / 24.21 / 23.67 ms（keyword / hybrid / vector），公开样本库 4.56 / 9.79 / 9.52 ms。旧索引缺画像时查询降级现算、不报错，下次增量重建自动补建画像（不重算向量）。
 - **语义冲突宁漏勿错杀**：只认同主题（主题词重合 ≥4）+ 同具名键 + 正负对立 + 对立从句提及对方标题主题词，归档/会话/快照/画像/索引/变更日志不作冲突源；同类型多值、同向表述、擦边提及不标（合成负例 0 误报，私有 53 条检出 2 对均为期望冲突对）。
 - **私有集无依据拒答不硬调**：keyword / vector 私有拒答率仍 0.75（各 1 题漏拒）；为拦住它会拖掉公开集指标，覆盖率阈值 0.65 与 vector 距离 0.558 维持不动；hybrid 阈值 0.054 → 0.048 只用于救回私有 2 道被误拒的支持题（公开拒答率 1.0 不变）。

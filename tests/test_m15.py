@@ -344,7 +344,9 @@ def test_mcp_ingest_tools_registered_only_when_write_switch_on():
     assert "ingest_url" not in off and "list_pending" not in off
 
     on = _list_names(create_server(True))
-    assert on == READ_TOOLS | {"feed_memory", "dream_preview", "dream_apply"} | INGEST_TOOLS
+    assert on == (
+        READ_TOOLS | {"feed_memory", "dream_preview", "dream_apply", "rebuild_index"} | INGEST_TOOLS
+    )
     # 红线：不暴露 approve / discard
     assert not any(("approve" in name or "discard" in name) for name in on)
 

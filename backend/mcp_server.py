@@ -7,13 +7,18 @@
 - get_memory：复用 app.get_memory（与 REST /memories/{id} 同字段）
 - freshness_report：复用 app.get_freshness（与 REST /freshness 同字段）
 
-写工具（M12 三件 + M15 两件，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1 时注册，共五件、合计十件）：
-- feed_memory：复用 app.run_feed（与 REST POST /feed 同判定、同沙盒口径，走同一把写锁）
+写工具（M12 三件 + M15 两件 + 优化段5 一键索引，默认关闭：仅环境变量 MEMLAYERS_MCP_WRITE=1
+时注册，共六件、合计十一件）：
+- feed_memory：复用 app.run_feed（与 REST POST /feed 同判定、同沙盒口径，走同一把写锁；
+  写入成功自动对受影响文件增量同步索引）
 - dream_preview：复用 app.run_dream_preview（只读预览，不落盘）
-- dream_apply：复用 app.run_dream_apply（与 REST POST /dream/apply 同锁同重检，只写沙盒副本）
+- dream_apply：复用 app.run_dream_apply（与 REST POST /dream/apply 同锁同重检，只写沙盒副本；
+  改写成功自动对受影响文件增量同步索引）
 - ingest_url：复用 app.post_ingest（与 REST POST /ingest 同口径：不落盘记忆库；媒体链接立即返回
   status=running 的任务 id 与轮询提示 poll，完成后变 pending 待审；文本/网页档同步落 pending）
 - list_pending：复用 app.get_ingest_list(status="pending")（待审任务摘要，与 REST GET /ingest?status=pending 同字段）
+- rebuild_index：复用 app.post_index_rebuild（与 REST POST /index/rebuild 同字段；手动增量刷新/重建
+  索引的兜底入口，正常写入已自动同步）
 M15 红线：不暴露 approve/discard——批准留给人（网页面板 / REST / CLI），工具描述写明。
 
 只读资源（优化段3，默认注册，与写开关无关、始终只读）：
@@ -56,13 +61,16 @@ _READ_INSTRUCTIONS = (
 )
 
 _WRITE_INSTRUCTIONS = (
-    "写工具已启用（MEMLAYERS_MCP_WRITE=1，共五件）：feed_memory 写入只落沙盒副本（源 vault 只读，"
+    "写工具已启用（MEMLAYERS_MCP_WRITE=1，共六件）：feed_memory 写入只落沙盒副本（源 vault 只读，"
     "POST /sandbox/reset 可恢复），判定口径与 REST POST /feed 一致；dream_preview 只读预览、"
     "不改库并返回 fingerprint；dream_apply 应用归并前必须先经 dream_preview 拿到 fingerprint "
     "并以 expected 传入，预览后状态已变会被拒绝（409）且不改写任何文件，写入同样只落沙盒副本。"
+    "feed_memory / dream_apply 写入成功后自动对受影响文件做增量索引同步（返回 index_sync 字段："
+    "updated/dirty/skipped；增量失败不回滚写入，会标记 dirty 并在下次检索前自动重试）。"
     "ingest_url 只建摄入任务、不写入记忆库：媒体链接后台异步执行（execution=async），"
     "立即返回任务 id 与 poll 轮询提示（GET /ingest/{id} 看 current_stage/stages/耗时），"
     "完成后转 pending 待审；list_pending 查看待审摘要；"
+    "rebuild_index 手动增量重建/刷新索引（正常写入已自动同步，仅在外部改文件或 dirty 自动刷新失败时兜底）。"
     "不提供 approve/discard——是否入库必须由人确认（网页面板 / REST / CLI）。"
 )
 
@@ -219,7 +227,9 @@ def create_server(write: bool | None = None) -> MCPServer:
                 "长文(>800字)或链接+出处 → L2 references；其余一句话事实 → L1 facts；"
                 "判不了 → inbox。写入范围：只写沙盒副本（源 vault 只读，POST /sandbox/reset 可恢复），"
                 "apply=true（默认）才落盘，apply=false 只判定不写；L0 满时只返回挤掉建议、"
-                "不自动挤也不写入。返回字段与 REST POST /feed 一致。"
+                "不自动挤也不写入。写入成功后自动对受影响文件增量同步检索索引（返回 index_sync："
+                "status=updated/dirty/skipped；增量失败不回滚写入，标记 dirty 并在下次检索前自动重试）。"
+                "返回字段与 REST POST /feed 一致。"
             )
         )
         def feed_memory(text: str, title: str | None = None, apply: bool = True) -> dict:
@@ -261,6 +271,8 @@ def create_server(write: bool | None = None) -> MCPServer:
                 "重跑冲突检测并比对指纹，预览后状态已被改动（冲突消失/新增、目标文件被改）"
                 "会以 409 拒绝且零改写，需重新 dream_preview 后再应用。"
                 "expected 省略时按当前最新方案应用（兼容路径，不推荐）。"
+                "改写成功后自动对受影响文件增量同步检索索引（返回 index_sync：status=updated/dirty/skipped；"
+                "增量失败不回滚写入，标记 dirty 并在下次检索前自动重试）。"
                 "返回字段与 REST POST /dream/apply 一致（applied/changed_files/receipt 等）。"
             )
         )
@@ -319,6 +331,23 @@ def create_server(write: bool | None = None) -> MCPServer:
         def list_pending() -> dict:
             """看待审任务列表（只读；批准留给人）。"""
             return api.get_ingest_list(status="pending")
+
+        @srv.tool(
+            description=(
+                "增量重建/刷新检索索引（写工具，手动兜底入口）：按文件 sha256 只重算变更/新增篇的 "
+                "chunk、向量与语义画像，索引缺失或模型/维度变化时全量重建，与 REST POST /index/rebuild "
+                "同口径同字段（chunk_count/file_count/rebuilt_files/skipped_files/full_rebuild 等）。"
+                "正常情况下 feed_memory / dream_apply / approve 写入后已自动增量同步，本工具用于："
+                "外部直接改动了沙盒笔记需要立刻可检索、写入回执 index_sync.status=dirty 且检索时自动"
+                "刷新仍失败后的手动兜底。只操作索引文件，不改写任何记忆笔记，成功后会清除 dirty 标记。"
+            )
+        )
+        def rebuild_index() -> dict:
+            """手动增量重建/刷新索引（写工具；只操作索引，不改笔记）。"""
+            try:
+                return api.post_index_rebuild()
+            except HTTPException as exc:
+                raise ToolError(_http_error_text(exc)) from exc
 
     return srv
 
