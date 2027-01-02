@@ -16,10 +16,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date
 from pathlib import Path
 
-from .dream import detect_conflicts, detect_semantic_conflicts, pick_old_new
+from .dream import (
+    SemanticProfile,
+    build_semantic_profile,
+    detect_conflicts,
+    detect_semantic_conflicts,
+    pick_old_new,
+    semantic_candidate,
+    semantic_profile_from_dict,
+)
 from .embedding import Embedder
 from .indexer import connect
 from .parser import Layer, MemoryEntry, freshness_of
@@ -143,11 +152,58 @@ def _vector_candidates(conn, embedder: Embedder, query: str, limit: int) -> tupl
     return ranks, distances
 
 
+def _split_tokens(raw: str) -> list[str]:
+    """还原按行拼接的词表（空串 → 空列表）。"""
+    return [tok for tok in (raw or "").split("\n") if tok]
+
+
+def _load_semantic_profiles(
+    conn, wanted_paths: set[str] | None = None
+) -> dict[str, SemanticProfile]:
+    """读索引库里的条目语义画像；旧索引无画像表/单行损坏时按缺失处理（查询降级现算）。
+
+    ``wanted_paths`` 非空时只解码这些路径（排除归档/未验证等不参与语义冲突的条目）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT path, title_tokens, keywords, keys, neg, aff FROM semantic_profiles"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    profiles: dict[str, SemanticProfile] = {}
+    for path, title_tokens, keywords, keys, neg, aff in rows:
+        if wanted_paths is not None and path not in wanted_paths:
+            continue
+        try:
+            profiles[path] = semantic_profile_from_dict(
+                {
+                    "title_tokens": _split_tokens(title_tokens),
+                    "keywords": _split_tokens(keywords),
+                    "keys": _split_tokens(keys),
+                    "neg": json.loads(neg),
+                    "aff": json.loads(aff),
+                }
+            )
+        except (ValueError, TypeError):
+            continue
+    return profiles
+
+
+def _joined_chunk_text(conn, path: str) -> str:
+    """按 ordinal 拼接某路径的全部 chunk 正文（与建索引时画像口径一致）。"""
+    rows = conn.execute(
+        "SELECT text FROM chunks WHERE path = ? ORDER BY ordinal", (path,)
+    ).fetchall()
+    return "\n".join(r[0] for r in rows)
+
+
 def _mark_conflicts(conn, items: list[dict], query: str, today: date) -> int:
     """冲突对标注 + 对立面补入。
 
     单值冲突（端口/版本/日期/价格/主机）沿用 dream 自动口径，语义型冲突候选由
     dream.detect_semantic_conflicts 提供；两者并存，单值优先，同一条目只标一组。
+    语义画像从索引库 semantic_profiles 表直接读（不扫条目正文比对）；旧索引画像
+    缺失时对该篇降级现算，不报错。
     命中冲突一方而另一方不在 top-k 时，把另一方以补入条目追加到结果末尾：
     conflict_supplement=true、不占 top-k 名额、score 记 0（调用方能看到对立面）；
     双方都在 top-k 时只标注不补入。返回补入条目数。
@@ -155,35 +211,27 @@ def _mark_conflicts(conn, items: list[dict], query: str, today: date) -> int:
     ranked_paths = {it["path"] for it in items if not it.get("conflict_supplement")}
     if not ranked_paths:
         return 0
-    rows = conn.execute(
-        "SELECT id, path, title_chain, text, layer, verified, tags, ordinal"
-        " FROM chunks ORDER BY path, ordinal"
+    # 只取元数据（不读正文）；正文仅单值冲突的 L0/L1 条目与画像降级现算时按需读取
+    meta_rows = conn.execute(
+        "SELECT path, title_chain, layer, verified FROM chunks ORDER BY path, ordinal"
     ).fetchall()
     grouped: dict[str, dict] = {}
-    chunk_rows: dict[str, list[tuple]] = {}
-    for chunk_id, path, title_chain, text, layer, verified, tags, ordinal in rows:
-        g = grouped.setdefault(
-            path,
-            {
-                "texts": [],
-                "layer": layer,
-                "verified": verified,
-                "tags": tags,
-                "titles": title_chain,
-            },
-        )
-        g["texts"].append(text)
-        chunk_rows.setdefault(path, []).append(
-            (int(chunk_id), path, title_chain, text, layer, verified, ordinal)
-        )
+    for path, title_chain, layer, verified in meta_rows:
+        if path in grouped:
+            continue
+        try:
+            titles = json.loads(title_chain)
+        except (ValueError, TypeError):
+            titles = []
+        grouped[path] = {"titles": titles, "layer": layer, "verified": verified}
 
+    profiles_map: dict[str, SemanticProfile] = {}
     entries: list[MemoryEntry] = []
-    for path, g in grouped.items():
+    for path in sorted(grouped):
+        g = grouped[path]
         try:
             layer = Layer(g["layer"])
             verified = date.fromisoformat(g["verified"]) if g["verified"] else None
-            tags = json.loads(g["tags"])
-            titles = json.loads(g["titles"])
         except (ValueError, TypeError):
             continue
         entries.append(
@@ -191,23 +239,43 @@ def _mark_conflicts(conn, items: list[dict], query: str, today: date) -> int:
                 id=path,
                 layer=layer,
                 path=path,
-                title=titles[0] if titles else path,
-                tags=tags,
+                title=g["titles"][0] if g["titles"] else path,
+                tags=[],
                 verified=verified,
-                content="\n".join(g["texts"]),
+                content="",
             )
         )
 
+    # 旧索引缺画像（或画像行损坏）：仅对参与语义冲突的条目按需读正文现算，不报错
+    semantic_paths = {e.path for e in entries if semantic_candidate(e)}
+    profiles_map = _load_semantic_profiles(conn, semantic_paths)
+    for entry in entries:
+        if entry.path not in semantic_paths or entry.path in profiles_map:
+            continue
+        entry.content = _joined_chunk_text(conn, entry.path)
+        profiles_map[entry.path] = build_semantic_profile(entry)
+
+    # 单值冲突只比 L0/L1：仅这些条目加载正文
+    single_entries: list[MemoryEntry] = []
+    for entry in entries:
+        if entry.layer not in (Layer.L0, Layer.L1):
+            continue
+        if not entry.content:
+            entry.content = _joined_chunk_text(conn, entry.path)
+        single_entries.append(entry)
+
     candidates: list[tuple[int, MemoryEntry, MemoryEntry, str]] = []
     seen_pairs: set[frozenset[str]] = set()
-    for a, b, kind in detect_conflicts(entries):
+    for a, b, kind in detect_conflicts(single_entries):
         pair_key = frozenset((a.id, b.id))
         if pair_key in seen_pairs:
             continue
         old, new = pick_old_new(a, b)
         seen_pairs.add(pair_key)
         candidates.append((0, old, new, kind))
-    for old, new, kind in detect_semantic_conflicts(entries, focus_ids=ranked_paths):
+    for old, new, kind in detect_semantic_conflicts(
+        entries, focus_ids=ranked_paths, profiles=profiles_map
+    ):
         pair_key = frozenset((old.id, new.id))
         if pair_key in seen_pairs:
             continue
@@ -220,16 +288,21 @@ def _mark_conflicts(conn, items: list[dict], query: str, today: date) -> int:
 
     def supplement_item(path: str) -> dict | None:
         """按查询词覆盖挑该路径最相关的 chunk，构造补入条目（不占 top-k 名额）。"""
+        rows = conn.execute(
+            "SELECT id, title_chain, text, layer, verified, ordinal"
+            " FROM chunks WHERE path = ? ORDER BY ordinal",
+            (path,),
+        ).fetchall()
         best: tuple[tuple[int, int, int], tuple] | None = None
-        for row in chunk_rows.get(path, []):
-            cid, _p, _tc, text, _layer, _verified, _ordinal = row
+        for row in rows:
+            cid, _tc, text, _layer, _verified, ordinal = row
             overlap = sum(1 for tok in query_tokens if tok in str(text).lower())
-            key = (-overlap, row[6], cid)
+            key = (-overlap, ordinal, int(cid))
             if best is None or key < best[0]:
                 best = (key, row)
         if best is None:
             return None
-        cid, _p, title_chain, text, layer, verified, ordinal = best[1]
+        cid, title_chain, text, layer, verified, ordinal = best[1]
         try:
             verified_date = date.fromisoformat(verified) if verified else None
         except ValueError:

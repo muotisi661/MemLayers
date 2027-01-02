@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — 优化段1：语义画像预计算进索引（2027-01-02）
+
+把语义冲突检测的条目画像从「每次查询扫描正文现算」改为「建索引时预计算落库、查询直接读库比对」。
+
+- **画像落库**（`backend/dream.py`、`backend/indexer.py`）：新增 `SemanticProfile`（标题主题词 `title_tokens` / 主题词 `keywords` / 具名键 `keys` / 正负从句 `neg`·`aff`）与 `build_semantic_profile` / `semantic_profile_to_dict` / `semantic_profile_from_dict`；索引库新增 `semantic_profiles` 表（每篇一行，正文与标题口径与检索时从 chunk 重建的条目一致），全量建库与增量重建同步写入，删除/变更篇的画像随 chunk 一并清理，meta 记录 `semantic_profile_version=1`。
+- **查询读库**（`backend/search.py`）：`_mark_conflicts` 只查 chunk 元数据 + 直接读 `semantic_profiles` 比对，不再为语义冲突扫描全部条目正文；单值冲突仅对 L0/L1 条目加载正文，补入条目按需读取该路径 chunk。
+- **旧索引兼容**：旧索引无 `semantic_profiles` 表（或个别行缺失/损坏）时，查询对该篇降级现算、不报错且冲突结果一致；`POST /index/rebuild` 在文件 hash 全命中时也会只补建缺失/过期画像（不重算 embedding）。
+- **口径不变**：公开集 v1.1（32 题）与私有集 20 题聚合指标全部与 v0.5.0 基线一致（冲突 1.0、拒答 1.0 / 关键字与 vector 私有 0.75、Recall@5 与引用正确率不变）。
+- **延迟（p50）**：私有库 53 条 / 927 chunk，keyword / hybrid / vector 由 **50.24 / 63.79 / 65.23 ms 降至 18.27 / 24.21 / 23.67 ms**（语义冲突检测引入前为 12.09 / 27.1 / 22.5 ms）；公开样本库 14 文件 / 15 chunk 为 **4.56 / 9.79 / 9.52 ms**。
+- **测试与文档**：新增 4 例（画像持久化字段、增量更新/删除画像、旧索引缺表降级现算 + 自动回填且不重算向量、单行缺失降级/回填），全量 **313** 个 pytest 用例通过，`ruff check backend tests eval` 无告警；公开集结果写入 `eval/results/m9-semantic-profile.json`，`docs/eval-log.md`、README 中英文版延迟数字与已知限制同步更新。
+
 ## v0.5.0 — 冲突补全 + 真实库私有集评估 + MCP 只读资源（2027-01-01）
 
 三段攒版一起收口：① 检索冲突处理——dream 单值冲突从「只认端口」扩到版本 / 日期 / 价格 / 主机五类，新增只读语义冲突检测（同主题同具名键正负对立）与冲突对补入（命中一方而另一方不在 top-k 时补到末尾、不计排名），公开评估集扩到 v1.1（32 题），据公开 + 私有分布复核低置信阈值（hybrid 0.054 → 0.048）；② 真实库私有集评估——在一份私有笔记库的只读快照上跑 20 题私有集，只公布聚合数字与口径，题目与条目内容不进仓；③ MCP 默认新增只读 resources（layers / freshness / memory 模板）、写路径改为进程内 + 跨进程文件锁（REST / MCP / CLI 共用一把）、摄入待审区补齐截图；依赖迁到 `httpx2==2.18.4`，消除 `StarletteDeprecationWarning`。公开集 v1.1 新基线：hybrid / vector Recall@5 0.9444、引用正确率 0.9259、拒答 1.0、冲突 1.0（keyword 0.9259 / 0.8889 / 1.0 / 1.0，旧 30 题子集同口径复跑无回退）；私有集 20 题（仅聚合）：冲突正确率三模式 0 → 1.0、hybrid 支持题误拒 2 → 0、Recall@5 与拒答率持平（keyword / vector 拒答 0.75 如实保留），语义冲突在私有 53 条中检出 2 对且均为期望冲突对、额外候选 0。全量 **309** 个 pytest 用例通过，`ruff check backend tests eval` 无告警。

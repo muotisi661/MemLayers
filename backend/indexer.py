@@ -23,12 +23,39 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .chunker import CHUNK_MAX_CHARS, CHUNK_OVERLAP, Chunk, chunk_entry, file_hash
+from .dream import (
+    SEMANTIC_PROFILE_VERSION,
+    build_semantic_profile,
+    semantic_profile_to_dict,
+)
 from .embedding import Embedder, FastEmbedder
 from .parser import MemoryEntry, parse_vault
 from .sandbox import sandbox_dir
 from .tokenize import fts_text
 
 SCHEMA_VERSION = "1"
+
+# 语义画像表结构（与 schema 版本解耦：旧索引缺表时可按需补建/回填，不强制全量重建）
+_PROFILE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS semantic_profiles (
+    path TEXT PRIMARY KEY,
+    layer TEXT NOT NULL,
+    verified TEXT,
+    title TEXT NOT NULL,
+    title_tokens TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    keys TEXT NOT NULL,
+    neg TEXT NOT NULL,
+    aff TEXT NOT NULL,
+    profile_version TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+)
+"""
+_PROFILE_COLUMNS = (
+    "path, layer, verified, title, title_tokens, keywords, keys, neg, aff, "
+    "profile_version, updated_at"
+)
+_PROFILE_PLACEHOLDERS = ", ".join("?" * 11)
 
 # 建库/增量重建串行化：同一进程内并发 rebuild 不交叉写同一个索引文件
 _REBUILD_LOCK = threading.Lock()
@@ -79,6 +106,7 @@ def _create_schema(conn: sqlite3.Connection, dim: int) -> None:
             file_hash TEXT NOT NULL,
             ordinal INTEGER NOT NULL
         );
+        {_PROFILE_TABLE_SQL.strip()};
         CREATE INDEX idx_chunks_path ON chunks(path);
         CREATE VIRTUAL TABLE chunks_fts USING fts5(tokens, tokenize='unicode61');
         CREATE VIRTUAL TABLE vec_chunks USING vec0(
@@ -140,6 +168,47 @@ class RebuildResult:
         }
 
 
+def _profile_row(entry: MemoryEntry, chunks: list[Chunk], now: str) -> tuple:
+    """单篇语义画像落库行；正文/标题口径与检索时从 chunk 重建的条目一致。"""
+    title = chunks[0].title_chain[0] if chunks and chunks[0].title_chain else entry.path
+    joined = "\n".join(c.text for c in chunks)
+    profile_entry = MemoryEntry(
+        id=entry.path,
+        layer=entry.layer,
+        path=entry.path,
+        title=title,
+        tags=list(entry.tags),
+        verified=entry.verified,
+        content=joined,
+    )
+    payload = semantic_profile_to_dict(build_semantic_profile(profile_entry))
+    return (
+        entry.path,
+        entry.layer.value,
+        entry.verified.isoformat() if entry.verified else None,
+        title,
+        # 词表按行拼接（词本身不含换行）：读取端 split 比 JSON 解析省时，查询热路径更快
+        "\n".join(payload["title_tokens"]),
+        "\n".join(payload["keywords"]),
+        "\n".join(payload["keys"]),
+        json.dumps(payload["neg"], ensure_ascii=False),
+        json.dumps(payload["aff"], ensure_ascii=False),
+        SEMANTIC_PROFILE_VERSION,
+        now,
+    )
+
+
+def _insert_profiles(conn: sqlite3.Connection, rows: list[tuple]) -> None:
+    """写入/覆盖语义画像行（调用方负责事务）。"""
+    if not rows:
+        return
+    conn.executemany(
+        f"INSERT OR REPLACE INTO semantic_profiles({_PROFILE_COLUMNS})"
+        f" VALUES ({_PROFILE_PLACEHOLDERS})",
+        rows,
+    )
+
+
 def _insert_chunks(conn: sqlite3.Connection, chunks: list[Chunk], vectors: list[list[float]]) -> None:
     """把 chunk 正文同时写入 chunks / chunks_fts / vec_chunks（调用方负责事务）。"""
     import sqlite_vec
@@ -186,6 +255,7 @@ def build_index(
     entries = parse_vault(root, today=today)
 
     chunks: list[Chunk] = []
+    chunks_by_path: dict[str, list[Chunk]] = {}
     per_file: dict[str, tuple[str, int]] = {}
     for entry in entries:
         src = root / entry.path
@@ -195,6 +265,7 @@ def build_index(
             digest = ""
         entry_chunks = chunk_entry(entry, digest)
         chunks.extend(entry_chunks)
+        chunks_by_path[entry.path] = entry_chunks
         per_file[entry.path] = (digest, len(entry_chunks))
 
     vectors = embedder.embed([c.text for c in chunks]) if chunks else []
@@ -215,6 +286,10 @@ def build_index(
                 (path, digest, count, now),
             )
         _insert_chunks(conn, chunks, vectors)
+        _insert_profiles(
+            conn,
+            [_profile_row(entry, chunks_by_path[entry.path], now) for entry in entries],
+        )
         meta = {
             "schema_version": SCHEMA_VERSION,
             "embedding_model": embedder.model_name,
@@ -223,6 +298,7 @@ def build_index(
             "chunk_max_chars": str(CHUNK_MAX_CHARS),
             "chunk_overlap": str(CHUNK_OVERLAP),
             "keyword_tokenizer": "unicode61+cjk-bigram",
+            "semantic_profile_version": SEMANTIC_PROFILE_VERSION,
         }
         conn.executemany("INSERT INTO meta(key, value) VALUES (?, ?)", list(meta.items()))
         conn.commit()
@@ -316,12 +392,23 @@ def _rebuild_locked(
 
     conn = connect(db)
     try:
+        # 旧索引可能没有画像表：按需补建，随后在增量段回填缺失/过期画像
+        conn.execute(_PROFILE_TABLE_SQL)
         stored = dict(conn.execute("SELECT path, file_hash FROM files").fetchall())
         removed_paths = sorted(p for p in stored if p not in current)
         changed_paths = sorted(p for p, (_, digest) in current.items() if stored.get(p) != digest)
         skipped_files = len(current) - len(changed_paths)
+        stored_profiles = {
+            path: version
+            for path, version in conn.execute(
+                "SELECT path, profile_version FROM semantic_profiles"
+            ).fetchall()
+        }
+        stale_profile_paths = sorted(
+            p for p in current if stored_profiles.get(p) != SEMANTIC_PROFILE_VERSION
+        )
 
-        if not changed_paths and not removed_paths:
+        if not changed_paths and not removed_paths and not stale_profile_paths:
             total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             return RebuildResult(
                 db_path=db,
@@ -340,18 +427,31 @@ def _rebuild_locked(
 
         # 只对变更/新增篇切分 + 向量化；未变更篇不重算 embedding
         new_chunks: list[Chunk] = []
+        chunks_by_path: dict[str, list[Chunk]] = {}
         per_file: dict[str, int] = {}
         for path in changed_paths:
             entry, digest = current[path]
             entry_chunks = chunk_entry(entry, digest)
             new_chunks.extend(entry_chunks)
+            chunks_by_path[path] = entry_chunks
             per_file[path] = len(entry_chunks)
+
+        # 未变更但画像缺失/版本过期的旧索引条目：只重算画像，不重算向量
+        changed_set = set(changed_paths)
+        backfill_paths = [p for p in stale_profile_paths if p not in changed_set]
+        for path in backfill_paths:
+            entry, digest = current[path]
+            chunks_by_path[path] = chunk_entry(entry, digest)
 
         vectors = embedder.embed([c.text for c in new_chunks]) if new_chunks else []
         if len(vectors) != len(new_chunks):
             raise ValueError(f"向量条数不符：{len(vectors)} != {len(new_chunks)}")
 
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        profile_rows = [
+            _profile_row(current[path][0], chunks_by_path[path], now)
+            for path in changed_paths + backfill_paths
+        ]
         conn.execute("BEGIN IMMEDIATE")
         try:
             for path in changed_paths + removed_paths:
@@ -363,13 +463,19 @@ def _rebuild_locked(
                     conn.execute("DELETE FROM vec_chunks WHERE rowid = ?", (cid,))
                 conn.execute("DELETE FROM chunks WHERE path = ?", (path,))
                 conn.execute("DELETE FROM files WHERE path = ?", (path,))
+                conn.execute("DELETE FROM semantic_profiles WHERE path = ?", (path,))
             for path in changed_paths:
                 conn.execute(
                     "INSERT INTO files(path, file_hash, chunk_count, indexed_at) VALUES (?, ?, ?, ?)",
                     (path, current[path][1], per_file[path], now),
                 )
             _insert_chunks(conn, new_chunks, vectors)
+            _insert_profiles(conn, profile_rows)
             conn.execute("UPDATE meta SET value = ? WHERE key = 'built_at'", (now,))
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('semantic_profile_version', ?)",
+                (SEMANTIC_PROFILE_VERSION,),
+            )
             conn.commit()
         except Exception:
             conn.rollback()

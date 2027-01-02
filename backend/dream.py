@@ -559,6 +559,54 @@ def _semantic_profile(content: str) -> tuple[dict[str, list[str]], dict[str, lis
     return neg, aff
 
 
+SEMANTIC_PROFILE_VERSION = "1"
+
+
+@dataclass
+class SemanticProfile:
+    """单条目语义画像：主题词 / 具名键 / 标题主题词 / 正负从句（可持久化进索引）。"""
+
+    title_tokens: frozenset[str]
+    keywords: frozenset[str]
+    keys: frozenset[str]
+    neg: dict[str, list[str]]
+    aff: dict[str, list[str]]
+
+
+def build_semantic_profile(entry: MemoryEntry) -> SemanticProfile:
+    """按条目正文现算语义画像（与 detect_semantic_conflicts 同口径）。"""
+    neg, aff = _semantic_profile(entry.content)
+    return SemanticProfile(
+        title_tokens=frozenset(_semantic_title_tokens(entry)),
+        keywords=frozenset(_keywords(entry.content)),
+        keys=frozenset(semantic_key_tokens(entry.content)),
+        neg=neg,
+        aff=aff,
+    )
+
+
+def semantic_profile_to_dict(profile: SemanticProfile) -> dict:
+    """画像转可 JSON 序列化 dict（列表排序，落库稳定）。"""
+    return {
+        "title_tokens": sorted(profile.title_tokens),
+        "keywords": sorted(profile.keywords),
+        "keys": sorted(profile.keys),
+        "neg": {k: list(profile.neg[k]) for k in sorted(profile.neg)},
+        "aff": {k: list(profile.aff[k]) for k in sorted(profile.aff)},
+    }
+
+
+def semantic_profile_from_dict(data: dict) -> SemanticProfile:
+    """从落库 JSON dict 还原画像（字段缺失按空处理，不报错）。"""
+    return SemanticProfile(
+        title_tokens=frozenset(data.get("title_tokens") or []),
+        keywords=frozenset(data.get("keywords") or []),
+        keys=frozenset(data.get("keys") or []),
+        neg={str(k): list(v) for k, v in (data.get("neg") or {}).items()},
+        aff={str(k): list(v) for k, v in (data.get("aff") or {}).items()},
+    )
+
+
 def _semantic_excluded(entry: MemoryEntry) -> bool:
     """语义冲突候选不取归档/会话/快照/画像/索引与变更日志等历史或汇总条目。"""
     if entry.layer == Layer.L3:
@@ -569,36 +617,57 @@ def _semantic_excluded(entry: MemoryEntry) -> bool:
     return any(part in posix for part in _SEMANTIC_EXCLUDE_PARTS)
 
 
+def semantic_candidate(entry: MemoryEntry) -> bool:
+    """条目是否参与语义冲突候选（有 verified 且不在归档/会话/画像等排除范围）。"""
+    return not _semantic_excluded(entry) and entry.verified is not None
+
+
 def detect_semantic_conflicts(
-    entries: list[MemoryEntry], focus_ids: set[str] | list[str] | None = None
+    entries: list[MemoryEntry],
+    focus_ids: set[str] | list[str] | None = None,
+    profiles: dict[str, SemanticProfile] | None = None,
 ) -> list[tuple[MemoryEntry, MemoryEntry, str]]:
     """语义型冲突候选（只读）。返回 (old, new, "semantic")，new 为 preferred。
 
     ``focus_ids`` 非空时只比对至少一方命中的条目对（检索时只需给 top-k 补对立面，
     避免全库两两扫描拖慢查询延迟）。
+
+    ``profiles`` 非空时直接使用预计算画像（键为条目 id / 路径），不再读条目正文；
+    缺失某一篇时自动对该篇降级现算，不报错。
     """
     focus = set(focus_ids) if focus_ids is not None else None
     usable = [e for e in entries if not _semantic_excluded(e) and e.verified]
     if not usable:
         return []
-    keysets = {id(e): semantic_key_tokens(e.content) for e in usable}
-    keywords = {id(e): _keywords(e.content) for e in usable}
-    titles = {id(e): _semantic_title_tokens(e) for e in usable}
-    profiles: dict[int, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
+    precomputed = profiles or {}
+    keysets: dict[int, set[str]] = {}
+    keywords: dict[int, set[str]] = {}
+    titles: dict[int, set[str]] = {}
+    for e in usable:
+        p = precomputed.get(e.id) or precomputed.get(e.path)
+        keysets[id(e)] = set(p.keys) if p is not None else semantic_key_tokens(e.content)
+        keywords[id(e)] = set(p.keywords) if p is not None else _keywords(e.content)
+        titles[id(e)] = set(p.title_tokens) if p is not None else _semantic_title_tokens(e)
+    profile_cache: dict[int, tuple[dict[str, list[str]], dict[str, list[str]]]] = {}
     focus_key_sets: dict[int, set[str]] = {}
+
+    def profile(entry: MemoryEntry) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        cached = profile_cache.get(id(entry))
+        if cached is not None:
+            return cached
+        p = precomputed.get(entry.id) or precomputed.get(entry.path)
+        if p is not None:
+            cached = (p.neg, p.aff)
+        else:
+            cached = _semantic_profile(entry.content)
+        profile_cache[id(entry)] = cached
+        return cached
+
     if focus is not None:
         for entry in usable:
             if entry.id in focus:
-                prof = _semantic_profile(entry.content)
-                profiles[id(entry)] = prof
+                prof = profile(entry)
                 focus_key_sets[id(entry)] = set(prof[0]) | set(prof[1])
-
-    def profile(entry: MemoryEntry) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-        cached = profiles.get(id(entry))
-        if cached is None:
-            cached = _semantic_profile(entry.content)
-            profiles[id(entry)] = cached
-        return cached
 
     pairs: list[tuple[MemoryEntry, MemoryEntry, str]] = []
     for i in range(len(usable)):

@@ -4,7 +4,7 @@
 
 **A personal AI agent system with layered memory governance — local-model driven, runs offline, open source.**
 
-**v0.5.0** · 309 tests green · MIT
+**v0.5.0** · 313 tests green · MIT
 
 [Project page](https://muotisi661.github.io/MemLayers/) · [Releases](https://github.com/muotisi661/MemLayers/releases) · [Changelog](CHANGELOG.md) · [Evaluation log](docs/eval-log.md)
 
@@ -132,14 +132,14 @@ Two evaluations sit side by side: **public eval set v1.1** (32 questions, reprod
 
 ### Public set v1.1 (32 questions = 12 fact / 8 cross-document / 7 conflict / 5 unanswerable, reference date 2027-01-01)
 
-Command: `python eval/run_eval.py --date 2027-01-01 --calibrate --json eval/results/m8-semantic-conflict.json`
+Command: `python eval/run_eval.py --date 2027-01-01 --calibrate --json eval/results/m9-semantic-profile.json`
 Config snapshot: RRF k=30 / freshness decay fresh 1.0 · aging 0.9 · stale 0.85 · missing 1.0 / coverage_min 0.65 / hybrid score threshold 0.048 / keyword 0.027 / vector distance 0.558 / bge-small-zh-v1.5 512-dim / 14 files, 15 chunks.
 
 | Mode | Recall@5 | Full hit rate | Citation accuracy | Conflict accuracy | Unanswerable refusal rate | p50 latency (ms) |
 |---|---|---|---|---|---|---|
-| keyword (BM25 only) | 0.9259 | 0.8889 | 0.8889 | 1.0 | 1.0 | 3.64 |
-| hybrid | **0.9444** | **0.9259** | **0.9259** | 1.0 | 1.0 | 10.03 |
-| vector | **0.9444** | **0.9259** | **0.9259** | 1.0 | 1.0 | 9.5 |
+| keyword (BM25 only) | 0.9259 | 0.8889 | 0.8889 | 1.0 | 1.0 | 4.56 |
+| hybrid | **0.9444** | **0.9259** | **0.9259** | 1.0 | 1.0 | 9.79 |
+| vector | **0.9444** | **0.9259** | **0.9259** | 1.0 | 1.0 | 9.52 |
 
 None of the 27 answerable questions was wrongly refused; the questions that did not score a full hit missed on ranking (keyword F12/X13/X19, hybrid/vector F12/X19), which is outside the QA layer. Re-running the old 30-question subset under the same definitions showed no regression (Recall@5 / full hit rate / citation accuracy: keyword 0.92 / 0.88 / 0.88, hybrid 0.94 / 0.92 / 0.92, vector 0.94 / 0.92 / 0.92; refusal 1.0, conflict 1.0).
 
@@ -149,15 +149,15 @@ Sample pool of 50 documents (the vault held 57 Markdown files; dropping README/m
 
 | Mode | Recall@5 | Full hit rate | Citation accuracy | Conflict accuracy | Unanswerable refusal rate | p50 latency (ms) |
 |---|---|---|---|---|---|---|
-| keyword (BM25 only) | 0.9062 | 0.8125 | 0.5625 | 1.0 | 0.75 | 50.24 |
-| hybrid | 0.875 | 0.75 | 0.625 | 1.0 | 1.0 | 63.79 |
-| vector | 0.7812 | 0.6875 | 0.3125 | 1.0 | 0.75 | 65.23 |
+| keyword (BM25 only) | 0.9062 | 0.8125 | 0.5625 | 1.0 | 0.75 | 18.27 |
+| hybrid | 0.875 | 0.75 | 0.625 | 1.0 | 1.0 | 24.21 |
+| vector | 0.7812 | 0.6875 | 0.3125 | 1.0 | 0.75 | 23.67 |
 
 In plain terms:
 
 - **keyword has the best Recall@5 (0.9062) but refuses only 0.75 of the unanswerable questions** (one refused short: its `library_coverage=0.7778` sits above 0.65 and the score stayed under the threshold); vector is 0.75 as well. Raising the coverage threshold would wrongly refuse public answerable question X13 (0.7143), and tightening the vector distance would wrongly refuse public question F04 (0.558), so the thresholds were not bent to make the numbers look better — both distributions are recorded in the eval log.
 - **Conflict accuracy of 1.0 across all three modes** rests on appending the other side of a conflict to the end of the result list with `conflict_supplement=true` (`score=0`, excluded from Recall@5 and citation accuracy, not counted against top-k) when only one side is hit — it is not counted as ranked.
-- **Semantic conflict detection costs latency**: private-set p50 rose from 12.09 / 27.1 / 22.5 ms to 50.24 / 63.79 / 65.23 ms (the public sample vault stays in the millisecond range).
+- **Semantic profiles are precomputed into the index**: each entry's semantic profile (topic words / named keys / positive and negative clauses) is persisted in the `semantic_profiles` table during incremental indexing, so queries compare against the table instead of scanning entry text; private-set p50 falls to 18.27 / 24.21 / 23.67 ms (keyword / hybrid / vector, versus 12.09 / 27.1 / 22.5 ms before semantic conflict detection and 50.24 / 63.79 / 65.23 ms after it without this optimization), and the public sample vault sits at 4.56 / 9.79 / 9.52 ms. Old indexes without the profile table fall back to computing on the fly without error, and the next incremental rebuild backfills the profiles.
 - Keyword and vector citation accuracy on the private set (0.5625 / 0.3125) is clearly below the public set: real vaults have deeper title chains and far more variance in document length. This is a known weak spot.
 
 ## REST API
@@ -511,14 +511,14 @@ Roadmap:
 - **Phase 1 · Memory layer visualization** (done): four-layer flow, freshness decay timeline, dream-merge diff, feed classification interaction — consolidated into a single-page frontend (static hosting + four glass panels + timeline filtering + the feed loop + a dream demo)
 - **Phase 2 · Local RAG Q&A** (done): chunking and indexing + hybrid retrieval (RRF k=30) + freshness decay + single-value and semantic conflict flags + conflict-pair supplementation + coverage-based refusal + `/ask` and the frontend Q&A area + public eval set v1.1 (hybrid/vector Recall@5 0.9444, conflict 1.0, refusal 1.0) + 20-question private-set aggregate evaluation on a real vault
 - **Phase 3 · Content ingest pipeline** (done): text/web/audio-video (yt-dlp + faster-whisper) → refine (LLM / extractive fallback) → precheck (similarity/conflict flagged only) → `pending` review → human approve; three entry points: the frontend review area, the CLI, and MCP (create tasks and list review items only)
-- **Candidates for the next phase** (unscheduled): precomputing semantic profiles into the index to cut semantic conflict detection latency; true async ingest (the task model already reserves `execution: async`); a larger real-vault evaluation and a threshold review
+- **Candidates for the next phase** (unscheduled): true async ingest (the task model already reserves `execution: async`); raising citation accuracy; post-write index sync; a larger real-vault evaluation and a threshold review
 
 Known limitations:
 
 - **Douyin links need cookies**: feeding a link directly is often stopped by a cookie wall (`cookies_required`). MemLayers does not grab cookies, log in automatically, or fight anti-bot measures — use the fallback path and feed manually (`text` or `media_file`).
 - **ASR on CPU runs at about 1× realtime**: local faster-whisper `large-v3` defaults to CPU `int8` (it does not fit in 6 GB of VRAM), so long audio is slow synchronously (measured: 235 s of audio ≈ 227.7 s), and `execution` is still `sync`.
 - **Approve is not exposed to MCP**: MCP has only `ingest_url` / `list_pending`; approval must be confirmed by a human in the web panel, via REST, or in the CLI.
-- **Semantic conflict detection costs latency**: each query scans entry text profiles and compares them with the top-k entries; on the private vault (53 entries / 927 chunks) p50 rose to 50.24 / 63.79 / 65.23 ms (keyword / hybrid / vector), while the public sample vault stays in the millisecond range (3.64 / 10.03 / 9.5 ms).
+- **Semantic profiles are precomputed into the index**: each entry's semantic profile (topic words / named keys / positive and negative clauses) is written to the `semantic_profiles` table during incremental indexing, and queries compare against the table instead of scanning entry text; on the private vault (53 entries / 927 chunks) p50 drops from 50.24 / 63.79 / 65.23 ms to 18.27 / 24.21 / 23.67 ms (keyword / hybrid / vector), while the public sample vault sits at 4.56 / 9.79 / 9.52 ms. Old indexes without profiles compute on the fly without error, and the next incremental rebuild backfills them without recomputing embeddings.
 - **Semantic conflict detection prefers misses to false positives**: it only accepts the same topic (topic-word overlap ≥4) + the same named key + opposite polarity + the opposing clause mentioning the other side's title topic words; archive / session / snapshot / profile / index / changelog notes are never conflict sources; multiple values of the same type, same-direction statements and passing mentions are not flagged (0 false positives on synthetic negatives; on the private 53 entries the 2 pairs detected were both expected conflict pairs).
 - **Private-set refusals are not force-tuned**: keyword / vector private refusal rates remain 0.75 (one miss each); catching them would drag down the public-set metrics, so the coverage threshold 0.65 and the vector distance 0.558 stay as they are; the hybrid threshold moving 0.054 → 0.048 only rescues 2 private answerable questions that were wrongly refused (the public refusal rate stays 1.0).
 

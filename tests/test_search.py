@@ -1,6 +1,7 @@
 """M6 段2 接口测试：/index/rebuild 增量 + /search 三模式 + 融合/保鲜/冲突/降级。"""
 
 import hashlib
+import json
 import math
 import shutil
 from datetime import date, timedelta
@@ -523,6 +524,149 @@ def test_search_reports_coverage_fields_and_threshold(built_sample):
 
 
 # ---------- API：/index/rebuild 与 /search ----------
+
+
+# ---------- 语义画像预计算进索引 ----------
+
+
+def _read_profile(db: Path, path: str) -> dict | None:
+    conn = connect(db)
+    try:
+        row = conn.execute(
+            "SELECT layer, verified, title, title_tokens, keywords, keys, neg, aff,"
+            " profile_version FROM semantic_profiles WHERE path = ?",
+            (path,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    layer, verified, title, title_tokens, keywords, keys, neg, aff, version = row
+    return {
+        "layer": layer,
+        "verified": verified,
+        "title": title,
+        "title_tokens": set(title_tokens.split("\n")) if title_tokens else set(),
+        "keywords": set(keywords.split("\n")) if keywords else set(),
+        "keys": set(keys.split("\n")) if keys else set(),
+        "neg": json.loads(neg),
+        "aff": json.loads(aff),
+        "profile_version": version,
+    }
+
+
+def test_build_index_persists_semantic_profiles(built_sample):
+    db, _emb = built_sample
+    assert read_meta(db)["semantic_profile_version"] == "1"
+
+    new_prof = _read_profile(db, "memory/facts/deploy-strategy-new.md")
+    old_prof = _read_profile(db, "memory/facts/deploy-strategy-old.md")
+    assert new_prof is not None and old_prof is not None
+    # 主题词（_keywords 口径）+ 标题主题词 + 具名键 + 正负从句均已落库
+    assert "脚本" in new_prof["keywords"] and "部署" in new_prof["keywords"]
+    assert {"部署", "策略"} <= new_prof["title_tokens"]
+    assert "rolling-restart" in new_prof["keys"] and "blue-green" in new_prof["keys"]
+    assert "rolling-restart" in new_prof["neg"]
+    assert "rolling-restart" in old_prof["aff"]
+    assert new_prof["layer"] == "L1" and new_prof["verified"] == "2026-12-26"
+    assert new_prof["profile_version"] == "1"
+
+    conn = connect(db)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM semantic_profiles").fetchone()[0]
+    finally:
+        conn.close()
+    assert total == 14
+
+
+def test_rebuild_incremental_updates_and_removes_semantic_profile(tmp_path: Path):
+    vault = _copy_vault(tmp_path)
+    db = tmp_path / "index.sqlite"
+    rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    target = vault / "memory/facts/deploy-strategy-new.md"
+    untouched_before = _read_profile(db, "memory/facts/deploy-strategy-old.md")
+
+    target.write_text(
+        "---\ntags: [fact, deploy]\nverified: 2026-12-28\n---\n\n"
+        "# 部署策略\n\n部署脚本当前使用 `canary` 方案，`blue-green` 已停用。\n",
+        encoding="utf-8",
+    )
+    emb = HashEmbedder()
+    res = rebuild_index(vault, db_path=db, embedder=emb, today=TODAY)
+    assert res.changed_paths == ["memory/facts/deploy-strategy-new.md"]
+    assert len(emb.calls) == 1
+    updated = _read_profile(db, "memory/facts/deploy-strategy-new.md")
+    assert updated is not None
+    assert "canary" in updated["keys"] and "blue-green" in updated["neg"]
+    assert "canary" not in _read_profile(db, "memory/facts/deploy-strategy-old.md")["keys"]
+    assert _read_profile(db, "memory/facts/deploy-strategy-old.md") == untouched_before
+
+    target.unlink()
+    res2 = rebuild_index(vault, db_path=db, embedder=HashEmbedder(), today=TODAY)
+    assert res2.removed_paths == ["memory/facts/deploy-strategy-new.md"]
+    assert _read_profile(db, "memory/facts/deploy-strategy-new.md") is None
+
+
+def test_old_index_without_profile_table_falls_back_and_backfills(tmp_path: Path):
+    """旧索引无画像表：查询降级现算不报错、冲突结果一致；增量重建只补画像不重算向量。"""
+    db = tmp_path / "index.sqlite"
+    emb = HashEmbedder()
+    rebuild_index(SAMPLE_VAULT, db_path=db, embedder=emb, today=TODAY)
+    query = "部署脚本现在用什么方案？"
+    with_profiles = search_index(db, query, k=1, mode="keyword", today=TODAY)
+
+    conn = connect(db)
+    try:
+        conn.execute("DROP TABLE semantic_profiles")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 画像表不存在：不报错，语义冲突仍能靠正文降级现算标注/补入
+    fallback = search_index(db, query, k=1, mode="keyword", today=TODAY)
+    assert fallback["conflict_supplement_count"] == 1
+    assert fallback["results"][0]["conflict_kind"] == "semantic"
+    assert [
+        (it["path"], it["conflict_group"], it["preferred"]) for it in fallback["results"]
+    ] == [(it["path"], it["conflict_group"], it["preferred"]) for it in with_profiles["results"]]
+
+    # 增量重建：文件 hash 全命中不重算向量，但自动补建缺失画像
+    emb2 = HashEmbedder()
+    res = rebuild_index(SAMPLE_VAULT, db_path=db, embedder=emb2, today=TODAY)
+    assert emb2.calls == []
+    assert res.rebuilt_chunks == 0 and res.rebuilt_files == 0
+    conn = connect(db)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM semantic_profiles").fetchone()[0]
+    finally:
+        conn.close()
+    assert total == 14
+    assert _read_profile(db, "memory/facts/deploy-strategy-new.md") is not None
+    after = search_index(db, query, k=1, mode="keyword", today=TODAY)
+    assert after["conflict_supplement_count"] == 1
+
+
+def test_missing_single_profile_row_falls_back_and_backfills(tmp_path: Path):
+    db = tmp_path / "index.sqlite"
+    emb = HashEmbedder()
+    rebuild_index(SAMPLE_VAULT, db_path=db, embedder=emb, today=TODAY)
+    conn = connect(db)
+    try:
+        conn.execute(
+            "DELETE FROM semantic_profiles WHERE path = 'memory/facts/deploy-strategy-old.md'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    res = search_index(db, "部署脚本现在用什么方案？", k=1, mode="keyword", today=TODAY)
+    assert res["conflict_supplement_count"] == 1
+    assert res["results"][0]["conflict_kind"] == "semantic"
+
+    emb2 = HashEmbedder()
+    rebuilt = rebuild_index(SAMPLE_VAULT, db_path=db, embedder=emb2, today=TODAY)
+    assert rebuilt.rebuilt_chunks == 0 and emb2.calls == []
+    assert _read_profile(db, "memory/facts/deploy-strategy-old.md") is not None
 
 
 def test_api_search_without_index_returns_400(monkeypatch):
